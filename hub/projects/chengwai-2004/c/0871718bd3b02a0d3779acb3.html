@@ -1,5 +1,288 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文枢 · 审阅</title><meta name="robots" content="noindex">
-<script>(function(){var d=document.documentElement,m=localStorage.getItem('rv-theme');if(m)d.dataset.theme=m;var pp=localStorage.getItem('rv-paper');if(pp)d.dataset.paper=pp;var f=localStorage.getItem('rv-fs');if(f)d.style.setProperty('--fs',f+'px')})()</script><style>
+<!doctype html><html lang="zh-CN"><head><script>// reviewer-submit 1.2.0
+// Loaded before either password gate. A denied storage getter must not prevent decryption.
+const reviewStorage = {
+  getItem(k){try{return localStorage.getItem(k)}catch{return null}},
+  setItem(k,v){try{localStorage.setItem(k,v);return true}catch{return false}},
+  removeItem(k){try{localStorage.removeItem(k)}catch{}},
+  get length(){try{return localStorage.length}catch{return 0}},
+  key(i){try{return localStorage.key(i)}catch{return null}}
+};
+
+function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), delivered=()=>{}}){
+  const el=id=>document.getElementById(id);
+  const uid=()=>crypto.randomUUID();
+  const clock=()=>new Date().toTimeString().slice(0,5);
+  const encode=s=>new TextEncoder().encode(s);
+  function base64(bytes){
+    let data='';
+    for(let i=0;i<bytes.length;i+=32768)data+=String.fromCharCode(...bytes.slice(i,i+32768));
+    return btoa(data);
+  }
+  const sha=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),
+                                  x=>x.toString(16).padStart(2,'0')).join('');
+  const keyPrefix='rv-review:'+JSON.stringify([P.book_id,P.edition,P.doc_id])+':';
+  const key=keyPrefix+P.sha+':'+(P.coldread_fp||'');
+  const bar=el('review-bar');
+  bar.innerHTML='<button id="review-status" aria-live="polite"></button><button id="review-submit"></button>';
+  const style=document.createElement('style');
+  style.textContent=`
+    #review-bar{display:flex;align-items:center;justify-content:center;gap:8px;max-width:100%;margin-inline:auto}
+    #review-status{font:13px/1.45 sans-serif;padding:6px;border:0;background:transparent;color:inherit}
+    #review-status.risk{font-weight:bold;background:#ffdf91;color:#602500}
+    #review-submit,#review-copy{font:bold 14px/1.5 sans-serif;padding:8px 12px;color:var(--card);background:var(--fg);border:0;white-space:nowrap}
+    .review-box{margin:auto;padding:20px;width:min(460px,96vw);max-height:92dvh;background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:14px;font:15px/1.6 sans-serif}
+    .review-box::backdrop{background:#1116}
+    .review-box button{padding:9px;font-size:14px}
+    .review-box .exit{display:block;width:100%;margin-top:10px}
+    .review-box .close{float:right;padding:4px 10px}
+    .review-box label{display:block;padding:9px 0}
+    .review-box small{display:block;line-height:1.55;font-size:13px}
+    #review-manual{width:100%;height:90px;color:inherit;background:var(--bg);margin-top:8px}
+    #review-resume{display:block;margin:10px auto}
+    #review-resume[hidden]{display:none}
+    @media(max-width:900px){
+      header{flex-wrap:wrap;overflow-x:visible;gap:4px;padding:6px 8px}
+      header button{padding:4px 6px;font-size:13px}
+      header #st:empty{display:none}
+      #review-bar{flex:0 0 100%;min-width:0;order:1}
+      #review-status{min-width:0;white-space:normal;overflow-wrap:anywhere}
+      #review-submit{flex:none}
+    }
+    @media(max-width:600px){.review-box{margin:auto auto 0;width:100%;max-width:100%;border-radius:16px 16px 0 0;padding:16px 18px max(20px,env(safe-area-inset-bottom))}}
+  `;
+  document.body.append(style);
+  function dialog(id,title,html){
+    const d=document.createElement('dialog');
+    d.id=id;d.className='review-box';d.setAttribute('aria-label',title);
+    d.innerHTML='<button class="close">关闭</button><strong>'+title+'</strong>'+html;
+    d.querySelector('.close').onclick=()=>d.close();
+    document.body.append(d);
+    return d;
+  }
+  const backup=dialog('review-backup','本机批注',`
+    <button class="exit" id="review-export">导出本机备份（.json）</button>
+    <small>备份仅用于本页合并恢复。交回审阅请点「提交审阅」。</small>
+    <button class="exit" id="review-import">从备份恢复（合并，绝不覆盖）</button>
+    <input id="review-file" type="file" accept=".json" hidden>
+    <small role="status" id="review-result"></small>`);
+  const panel=dialog('review-panel','这一版，你怎么看？',`
+    <label><input type="radio" name="stance" id="review-talk"> 💬 先聊透再改</label>
+    <label><input type="radio" name="stance" id="review-pass"> ✅ 通过本版</label>
+    <small>粘回对话后，由你确认锁定。</small><hr>
+    <button class="exit" id="review-copy"></button>
+    <button class="exit" id="review-github">另存一份到 GitHub（可选）</button>
+    <small id="review-tip" role="status"></small>
+    <textarea readonly hidden id="review-manual" aria-label="手动复制"></textarea>`);
+  const status=el('review-status'), submit=el('review-submit'), copy=el('review-copy');
+  const tip=el('review-tip'), manual=el('review-manual'), github=el('review-github');
+  const talk=el('review-talk'), pass=el('review-pass');
+  const recover=document.createElement('button');
+  recover.id='review-resume';document.querySelector('header').after(recover);
+  const content=n=>JSON.stringify([n.n,n.target,n.q,n.c]);
+  const valid=n=>n&&Number.isSafeInteger(n.n)&&n.n>=0&&typeof n.q==='string'&&typeof n.c==='string'&&n.c.trim();
+  const validID=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
+  const validNote=n=>valid(n)&&validID(n.note_id)&&Number.isSafeInteger(n.note_rev)&&n.note_rev>0&&
+    (!P.kind||n.target==='global'||P.targets.includes(n.target))&&(!n.round||n.round===P.coldread_fp);
+  const validDraft=n=>valid(n)&&validID(n.draft_id);
+  const normalize=n=>({...n,note_id:n.note_id||n.id||uid(),note_rev:n.note_rev||1});
+  let state={notes:[],drafts:[],sent:{},saved:clock()}, corrupt=false;
+  try{
+    const raw=reviewStorage.getItem(key);
+    if(raw){
+      const loaded=JSON.parse(raw);
+      if(!loaded.notes.every(validNote)||!loaded.drafts.every(validDraft)||!loaded.sent)throw Error();
+      state=loaded;
+    }else{
+      const old=JSON.parse(reviewStorage.getItem(legacyKey)||'[]');
+      state.notes=(old.a||old).filter(n=>valid(n)&&(!n.round||n.round===P.coldread_fp)).map(normalize);
+    }
+  }catch{corrupt=true}
+  const previous=document.createElement('details');
+  const summary=document.createElement('summary');previous.append(summary);
+  for(let i=0;i<reviewStorage.length;i++){
+    const k=reviewStorage.key(i);
+    if(!k||k===key)continue;
+    const legacy=k.startsWith(legacyKey.slice(0,legacyKey.lastIndexOf(':')+1))&&/:[a-f0-9]{8}$/.test(k);
+    if(!legacy&&!k.startsWith(keyPrefix))continue;
+    try{
+      const old=JSON.parse(reviewStorage.getItem(k));
+      for(const n of [...(old.notes||old.a||old),...(old.drafts||[])]){
+        if(!valid(n)||k===legacyKey&&(!n.round||n.round===P.coldread_fp))continue;
+        const p=document.createElement('p');p.textContent=n.q+' ｜ '+n.c;previous.append(p);
+      }
+    }catch{}
+  }
+  if(previous.children.length>1){
+    summary.textContent='旧版批注 · 待重新定位';recover.after(previous);
+  }
+  let signatures=new Map(), active=null, snapshot=null;
+  const pending=()=>state.notes.filter(n=>state.sent[n.note_id]!==n.note_rev).length;
+  function persist(changed=true){
+    const saved=changed?clock():state.saved;
+    const ok=!corrupt&&reviewStorage.setItem(key,JSON.stringify({...state,saved}));
+    if(ok)state.saved=saved;
+    const count=state.notes.length,k=pending();
+    submit.textContent='提交审阅 ('+count+')';
+    status.classList.toggle('risk',!ok);
+    status.textContent=!ok?'这台设备存不住，请尽快提交或导出备份':
+      !state.returned?'已存本机 · '+state.saved+' · '+count+' 条':
+      k?'新增 '+k+' 条未交回':'已交回 '+state.returned+' · '+count+' 条';
+    recover.hidden=!state.drafts.length||!!active||P.readOnly;
+    recover.textContent='继续未写完的批注（'+state.drafts.length+'）';
+    window.onbeforeunload=k||state.drafts.length?e=>{e.preventDefault();e.returnValue='还有批注没交回'}:null;
+  }
+  function save(list,changed=true){
+    state.notes=list.map(n=>{
+      const x=normalize(n), old=signatures.get(x.note_id);
+      if(old&&old!==content(x))x.note_rev++;
+      return x;
+    });
+    signatures=new Map(state.notes.map(n=>[n.note_id,content(n)]));
+    persist(changed);render(state.notes);
+  }
+  function draft(n){
+    if(!active)active=uid();
+    state.drafts=state.drafts.filter(x=>x.draft_id!==active);
+    if(n&&n.c.trim())state.drafts.push({...n,draft_id:active});
+    if(!n)active=null;
+    persist();
+  }
+  recover.onclick=()=>{const d=state.drafts[0];active=d.draft_id;resume(d);persist()};
+  status.onclick=()=>backup.showModal();
+  function download(name,text,type){
+    const url=URL.createObjectURL(new Blob([text],{type}));
+    const a=document.createElement('a');a.href=url;a.download=name;a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),5000);
+  }
+  el('review-export').onclick=()=>{
+    const data={schema:'wenshu-review-backup/v1',key,notes:state.notes,drafts:state.drafts};
+    download('审阅备份-'+P.doc_id+'.json',JSON.stringify(data),'application/json');
+  };
+  el('review-import').onclick=()=>el('review-file').click();
+  el('review-file').onchange=async()=>{
+    const input=el('review-file'),result=el('review-result');
+    try{
+      const data=JSON.parse(await input.files[0].text());
+      if(data.schema!=='wenshu-review-backup/v1'||data.key!==key||
+         !Array.isArray(data.notes)||!Array.isArray(data.drafts)||!data.notes.every(validNote)||!data.drafts.every(validDraft))throw Error();
+      let added=0,skipped=0,conflicts=0;
+      function merge(old,incoming,id){
+        const merged=old.slice();
+        for(const n of incoming){
+          const from=n.origin_id||n[id];
+          const same=merged.filter(x=>(x.origin_id||x[id])===from);
+          if(same.some(x=>content(x)===content(n))){skipped++;continue}
+          if(same.length){merged.push({...n,origin_id:from,[id]:uid(),note_rev:1});conflicts++}
+          else merged.push({...n});
+          added++;
+        }
+        return merged;
+      }
+      const next=merge(state.notes,data.notes,'note_id');
+      state.drafts=merge(state.drafts,data.drafts,'draft_id');
+      save(next);
+      result.textContent='恢复 '+added+' 条，已有 '+skipped+' 条已跳过，冲突 '+conflicts+' 条已分别保留。';
+    }catch{result.textContent='请核对备份文件、作品和稿件版本。本机批注已保留。'}
+    input.value='';
+  };
+  function reset(){
+    snapshot=null;manual.hidden=true;manual.oncopy=null;copy.textContent='复制回执，粘回对话';
+    tip.textContent='粘回对话才算交回。本机批注会保留。';
+  }
+  submit.disabled=!!P.readOnly;
+  submit.onclick=()=>{
+    talk.checked=!!state.notes.length;pass.checked=!talk.checked;
+    reset();panel.showModal();
+  };
+  pass.onchange=talk.onchange=reset;
+  function freeze(){
+    if(snapshot)return snapshot;
+    const {book,ch,book_id,doc_id,edition,sha:source_sha256,fp,coldread_fp,chapter_no}=P;
+    const decision=pass.checked?'通过本版':'先聊透再改';
+    const changed=pending();
+    const notes=state.notes.map(n=>({...n,doc_id,target:n.target||(n.n?'p'+n.n:'global'),
+      carried:!!changed&&state.sent[n.note_id]===n.note_rev,
+      scope:!n.n?'whole_document':!P.kind?'paragraph':n.target.includes('.')?'beat':n.target.startsWith('ch')?'chapter':'section'}));
+    const payload={schema:'wenshu-review-packet/v1',book,book_id,ch,decision,action:decision,note_count:notes.length,
+      documents:[{doc_id,edition,chapter_no,source_sha256,fp,coldread_fp,ch}],notes,...extras()};
+    // A retry after reload and the second exit both use the same immutable bytes.
+    const previous=state.last;
+    if(previous){
+      const {time,local_time,submission_id,...prior}=previous;
+      const comparable=obj=>JSON.stringify(obj,(k,v)=>k==='carried'?undefined:v);
+      if(comparable(prior)===comparable(payload))return snapshot=previous;
+    }
+    snapshot=state.last={submission_id:uid(),time:new Date().toISOString(),local_time:clock(),...payload};
+    persist(false);
+    return snapshot;
+  }
+  async function receipt(bytes,count){
+    const digest=await sha(bytes);
+    const data=base64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    const parts=data.match(/.{1,12000}/g);
+    return parts.map((part,i)=>'<<<WENSHU-REVIEW-PACKET v1>>>\nlength='+bytes.length+' sha256='+digest+
+      ' notes='+count+' part='+(i+1)+'/'+parts.length+'\n'+part+'\n<<<END-WENSHU-REVIEW-PACKET>>>').join('\n');
+  }
+  async function encrypt(bytes){
+    const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+    const base=await crypto.subtle.importKey('raw',encode(password),'PBKDF2',false,['deriveKey']);
+    const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt']);
+    const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes);
+    return base64([...salt,...iv,...new Uint8Array(cipher)]);
+  }
+  function select(text,message){
+    tip.textContent=message;manual.hidden=false;manual.value=text;manual.focus();manual.select();
+  }
+  async function send(toGitHub){
+    const p=freeze(), bytes=encode(JSON.stringify(p));
+    const heading='【审阅回执】'+p.ch.replace(/[\r\n]/g,' ')+' · '+p.note_count+' 条 · '+p.decision+'\n'+
+      p.book+' · '+p.local_time+' 交回，等你确认后再改。\n';
+    copy.disabled=github.disabled=pass.disabled=talk.disabled=true;
+    manual.hidden=true;
+    try{
+      manual.oncopy=null;
+      if(bytes.length>16000000||p.note_count>40000){
+        tip.textContent='超出单份回执上限（16 MB 或 4 万条）。请先备份，再分批提交。';return;
+      }
+      if(bytes.length>4000000||p.note_count>10000){
+        download('审阅回执-'+P.doc_id+'.txt',await receipt(bytes,p.note_count),'text/plain;charset=utf-8');
+        tip.textContent='回执较长，已下载审阅回执（.txt）。请拖进对话或用 ingest-packet --file 入账。';return;
+      }
+      if(toGitHub){
+        const body=heading+await encrypt(bytes);
+        let url='https://github.com/r42hgghpkz-lang/review/issues/new?title='+encodeURIComponent('审阅+'+p.submission_id);
+        const long=encodeURIComponent(body).length>6000;
+        if(!long)url+='&body='+encodeURIComponent(body);
+        const opened=window.open(url,'_blank');
+        if(!opened){select(body,'浏览器拦住了 GitHub 窗口。允许弹窗后可以重试。');return}
+        tip.textContent='已打开 GitHub，请在那边点提交';
+        if(long)select(body,'已打开 GitHub，请在那边点提交。提交前先复制下方内容，粘到那边的正文框里。');
+        return;
+      }
+      const text=heading+'下面这段是校验码，不用看\n'+await receipt(bytes,p.note_count);
+      function copied(){
+        copy.textContent='✓ 已复制，回对话粘贴即可';
+        tip.textContent='粘回对话才算交回。本机批注会保留。';
+        for(const n of p.notes)state.sent[n.note_id]=n.note_rev;
+        state.returned=p.local_time;persist(false);delivered(p);
+      }
+      try{await navigator.clipboard.writeText(text)}
+      catch{
+        select(text,'回执已选中，长按或按 Ctrl+C 复制，粘回对话即可。');
+        manual.oncopy=()=>{if(!manual.selectionStart&&manual.selectionEnd===text.length)copied()};
+        return;
+      }
+      copied();
+    }catch{tip.textContent='这次没能生成回执，请重试或先导出备份。'}
+    finally{copy.disabled=github.disabled=pass.disabled=talk.disabled=false}
+  }
+  copy.onclick=()=>send(false);
+  github.onclick=()=>send(true);
+  save(state.notes,false);
+  return {save,draft};
+}
+</script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文枢 · 审阅</title><meta name="robots" content="noindex">
+<script>(function(){var d=document.documentElement,m=reviewStorage.getItem('rv-theme');if(m)d.dataset.theme=m;var pp=reviewStorage.getItem('rv-paper');if(pp)d.dataset.paper=pp;var f=reviewStorage.getItem('rv-fs');if(f)d.style.setProperty('--fs',f+'px')})()</script><style>
 :root{--bg:#faf8f3;--fg:#2b2b2b;--mu:#999;--ac:#c0392b;--hl:#fff1b8;--hv:#f1ece2;--card:#fff;--bd:#e6e0d4;--hd:#fffdf8ee;--chg:#e6f3ef;--chg-bd:#2a9d8f}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#1b1c1e;--fg:#d8d4cc;--mu:#777;--ac:#e0705f;--hl:#4a4020;--hv:#26272a;--card:#242528;--bd:#34353a;--hd:#1b1c1eee;--chg:#1e2e2a;--chg-bd:#3dbdae}}
 :root[data-theme=dark]{--bg:#1b1c1e;--fg:#d8d4cc;--mu:#777;--ac:#e0705f;--hl:#4a4020;--hv:#26272a;--card:#242528;--bd:#34353a;--hd:#1b1c1eee;--chg:#1e2e2a;--chg-bd:#3dbdae}
@@ -37,7 +320,7 @@ body:not(.cmp) .tx-d,body.cmp .tx-n{display:none}body:not(.cmp) .delp{display:no
 .dec .dec-btn{font:inherit;font-size:13px;padding:3px 12px;border:1px solid var(--bd);background:var(--card);border-radius:6px;cursor:pointer;color:var(--fg)}
 .dec .dec-cfm{background:var(--ac);color:#fff;border-color:var(--ac);font-weight:600}
 #cbx{position:fixed;inset:20% 5% auto 5%;height:50%;z-index:20;display:none;width:90%;font:14px/1.5 sans-serif;background:var(--card);color:var(--fg);border:2px solid var(--ac);border-radius:8px;padding:8px}
-@media(max-width:600px){#xm,#xj,#cp,#sub,#meta{display:none}#st{flex-basis:100%;overflow-wrap:anywhere}.big{font-size:14px;padding:6px 10px}}
+@media(max-width:600px){#meta{display:none}#st{flex-basis:100%;overflow-wrap:anywhere}.big{font-size:14px;padding:6px 10px}}
 @media(max-width:900px){aside{display:none;position:fixed;inset:var(--header-h,45px) 0 0 0;width:auto;height:auto;background:var(--bg);z-index:6}aside.open{display:block}#tg{display:inline}p .n{position:static;display:inline-block;width:auto;margin-right:.4em}p .chg-badge{position:static;display:inline-block;margin:0 .35em 0 0;vertical-align:middle}p{font-size:17px;text-indent:0}header{padding:8px}}
 p .eb{position:absolute;right:-3.4em;top:.35em;text-indent:0;font:11px/1 sans-serif;padding:3px 6px;opacity:.55}p:hover .eb,p.aedit .eb{opacity:1}p.aedit{box-shadow:inset 3px 0 0 #5b8fd4;background:#eef3fb}:root[data-theme=dark] p.aedit{background:rgba(90,120,160,.10);box-shadow:inset 3px 0 0 #4a6480}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) p.aedit{background:rgba(90,120,160,.10);box-shadow:inset 3px 0 0 #4a6480}}:root[data-theme=dark] #aes,:root[data-theme=dark] #aeok{background:#3a5a8a!important;border-color:#3a5a8a!important}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) #aes,:root:not([data-theme=light]) #aeok{background:#3a5a8a!important;border-color:#3a5a8a!important}}:root[data-theme=dark] #aed{border-color:#4a6480}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) #aed{border-color:#4a6480}}
 p.authd{box-shadow:inset 3px 0 0 #3a9a6a}p .aut{display:inline-block;margin-left:.5em;font:11px/1.6 sans-serif;color:#2e7d55;border:1px solid #9fd0b4;border-radius:8px;padding:0 6px;text-indent:0;vertical-align:middle}:root[data-theme=dark] p.authd{box-shadow:inset 3px 0 0 #3f7a5c}:root[data-theme=dark] p .aut{color:#8fc7a6;border-color:#3f6a52;background:rgba(80,140,110,.10)}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) p.authd{box-shadow:inset 3px 0 0 #3f7a5c}:root:not([data-theme=light]) p .aut{color:#8fc7a6;border-color:#3f6a52;background:rgba(80,140,110,.10)}}#migbar{display:none;margin:10px 0;padding:10px 12px;border:1px solid #c9a227;border-radius:8px;background:#fff8e1;font:14px/1.7 sans-serif}#migbar .cfx{margin-top:8px;border-top:1px dashed var(--bd);padding-top:6px}#migbar .cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px;font:15px/1.7 serif}#migbar .cfg>div{border:1px solid var(--bd);border-radius:6px;padding:6px;background:var(--card)}:root[data-theme=dark] #migbar{background:#2a2618;border-color:#6b5a22;color:var(--fg)}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) #migbar{background:#2a2618;border-color:#6b5a22;color:var(--fg)}}
@@ -80,33 +363,32 @@ main p #ed{position:static;transform:none;width:auto;box-shadow:none;margin:.3em
 </style><style id="cbcss">
 .cbub{display:inline-block;position:relative;margin-left:.35em;font:12px/1 sans-serif;color:var(--mu);opacity:.8;text-indent:0;vertical-align:baseline;cursor:pointer;user-select:none;-webkit-user-select:none;white-space:nowrap}.cbub::before{content:"";position:absolute;left:-14px;right:-14px;top:-16px;bottom:-16px}.cbub:hover{opacity:1;color:var(--ac)}.cbub.on{color:var(--ac);opacity:1}
 main p #cl{display:block;margin:.4em 0 0;padding:6px 0 0;border-top:1px dashed var(--bd);text-indent:0;font:14px/1.6 sans-serif;color:var(--fg)}#cl .ci{padding:6px 0;border-bottom:1px dotted var(--bd)}#cl .cq{color:var(--mu);font-size:12px;overflow:hidden;max-height:1.6em;overflow-wrap:anywhere}main{min-width:0}#cl{max-width:100%;overflow:hidden}#cl .cm{color:var(--mu);font-size:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}#cl .tm{flex:1 1 auto;min-width:0}#cl .cb{overflow-wrap:anywhere}#cl .cm button{min-height:44px;min-width:56px}#cl .sent{font-size:12px;color:var(--mu)}
-#allnotes-bar{display:none;max-width:700px;margin:10px auto 0;padding:10px 14px;border:1px solid var(--ac);border-radius:10px;background:var(--card);font:14px/1.6 sans-serif}#allnotes-bar.show{display:block}#allnotes-bar .an-item{border-left:3px solid var(--ac);padding:4px 8px;margin:6px 0;background:var(--bg);border-radius:0 6px 6px 0}#allnotes-bar .an-meta{font-size:12px;color:var(--mu);display:flex;gap:8px;align-items:center;justify-content:space-between}</style></head><body><header><a href="../index.html" style="text-decoration:none;color:var(--mu)">← 目录</a><b id="hdt">文枢 · 审阅</b><span id="meta"></span><span id="st"></span><span id="aecnt"></span><button id="lk" class="big" style="background:#2e8b57;border-color:#2e8b57">通过锁定</button><button id="rj" class="big">打回</button><button id="allnote">+ 全文批注</button><button id="sub">提交批注</button><button id="cp">复制全部批注</button><button id="tx">复制正文</button><button id="aes" style="display:none;background:#2f6fd0;color:#fff;border-color:#2f6fd0">提交微调</button><button id="tg">批注</button><button id="xm">MD</button><button id="xj">JSON</button><button id="th" title="浅色/深色">◐</button><button id="fsm" class="rdc" title="字号小">A-</button><button id="fsp" class="rdc" title="字号大">A+</button><button id="bgc" class="rdc" title="底色：米白／护眼／深色">底色</button><button id="rdm" class="rdc" title="显示段落号、标记、侧栏">编辑模式</button></header>
+#allnotes-bar{display:none;max-width:700px;margin:10px auto 0;padding:10px 14px;border:1px solid var(--ac);border-radius:10px;background:var(--card);font:14px/1.6 sans-serif}#allnotes-bar.show{display:block}#allnotes-bar .an-item{border-left:3px solid var(--ac);padding:4px 8px;margin:6px 0;background:var(--bg);border-radius:0 6px 6px 0}#allnotes-bar .an-meta{font-size:12px;color:var(--mu);display:flex;gap:8px;align-items:center;justify-content:space-between}</style></head><body><header><a href="../index.html" style="text-decoration:none;color:var(--mu)">← 目录</a><b id="hdt">文枢 · 审阅</b><span id="meta"></span><span id="st"></span><span id="aecnt"></span><button id="allnote">+ 全文批注</button><div id="review-bar"></div><button id="tx">复制正文</button><button id="tg">批注</button><button id="th" title="浅色/深色">◐</button><button id="fsm" class="rdc" title="字号小">A-</button><button id="fsp" class="rdc" title="字号大">A+</button><button id="bgc" class="rdc" title="底色：米白／护眼／深色">底色</button><button id="rdm" class="rdc" title="显示段落号、标记、侧栏">编辑模式</button></header>
 <div id="chgbar"></div><div id="df"></div><div id="draft-recovery"></div><div id="decbar"></div><div id="plbar"></div><div id="allnotes-bar"></div><div class="wrap"><main id="m"></main><aside id="sd"></aside></div><div id="tail"></div>
-<div id="aed"><b>作者微调 ¶<span id="aen"></span></b><div class="q" id="aeo"></div><textarea id="aet" rows="6" style="white-space:pre-wrap"></textarea><div style="font-size:12px;color:var(--mu)">在本段原地改；可回车换行（换行＝拆成新段落，空行忽略），不能清空。点「保存」只存本机草稿；可连改多段。全部改完后点顶栏「提交微调并锁定」／「打回」／「提交批注」。</div><div class="aebar"><button id="aer">恢复原文</button> <button id="aec">取消</button> <button id="aeok" style="background:#2f6fd0;color:#fff;border-color:#2f6fd0">保存</button></div></div><button id="fb">批注</button><textarea id="cbx" readonly></textarea>
+<div id="aed"><b>作者微调 ¶<span id="aen"></span></b><div class="q" id="aeo"></div><textarea id="aet" rows="6" style="white-space:pre-wrap"></textarea><div style="font-size:12px;color:var(--mu)">在本段原地改；可回车换行（换行＝拆成新段落，空行忽略），不能清空。点「保存」只存本机草稿；可连改多段。全部改完后点顶栏「提交审阅」。</div><div class="aebar"><button id="aer">恢复原文</button> <button id="aec">取消</button> <button id="aeok" style="background:#2f6fd0;color:#fff;border-color:#2f6fd0">保存</button></div></div><button id="fb">批注</button><textarea id="cbx" readonly></textarea>
 <div id="ed"><div class="q" id="eq"></div><textarea id="et" placeholder="写批注…（Ctrl+Enter 保存）"></textarea><div style="text-align:right;margin-top:6px"><button id="ec">取消</button> <button id="es" style="background:var(--ac);color:#fff;border-color:var(--ac)">保存</button></div></div>
 <div id="gate" style="position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;align-items:center;justify-content:center;font-family:sans-serif"><form id="gf" style="width:min(340px,90vw);background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:20px">
 <div style="font-size:17px;margin-bottom:10px">请输入阅读密码</div><input id="gp" type="password" autocomplete="current-password" style="width:100%;font-size:16px;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)">
 <label style="display:block;margin:10px 0;font-size:14px"><input type="checkbox" id="gr"> 记住密码（仅本机）</label><button style="width:100%;padding:8px;background:var(--ac);color:#fff;border:0;border-radius:6px">打开</button><div id="gm" style="color:var(--ac);font-size:13px;margin-top:8px"></div></form></div>
 <script>
-const ENC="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",FID="0871718bd3b02a0d3779acb3";let PW=null,P=null;
+const ENC="fFoq+w+zZnSKdEzQRLCwB3zccsQ9etDFt9DSiF+4TFcRe0ZKH/DYRodmPGio941nSuNUVIleu88WB+rsNPwzeslPrgC+zrXkueXhr6ce/559sdLe6pe76hLAcFLJbFmhaDgK6uhYrgEfeNLFjU10HwgMdZK18Vz1B+62lzhYZdgltK9nKT84lY5ZXlPfHT0itvFg+h5FJMsjsYanKHVOSc5INWfxyO+x+oEfmOTCy1SQUdArQJp3rIeC4jyGIb0+lMNKynFJWSczvf2ekxkBGvXUcneveQI0+VpLLUz0MRNGVQpn8lwlw03QgeJgJPmDjtBhE0ffnYRkvedWZSXyTR6mKS4CwOg/Dt7q58pK0UndxotfkLb+o7uc9XXWPtEJlDCIbianoACKtKVd8mjxp5UYkBvfKVfQEukYyvBz/h1yOhQ6kxu/T1A5DLHKZDun87ABPX7zlITovgQDawo/A7rLmRi3sGDkjSym3sIaAL0WuUICAmJaGPWu9/yEcjtQiBU4nNTCHRAlPgvbr4YDIaBr/P8NnNlcHOInMilI+wxN4PpM5zCLX586zmqoBK6t/YP5xxKhu+VgVvPWuivhhQy9hv4xjGcw2qS34JTAENDqV1rhrqDIv55EHLF6EKR74qtYok0BSW6XTIzLosI9xbjjGai8FRyKAwgzoCN+BYCNjmkbGzSKtXxdJHPflatNSHKomHq0r7+UB+y+XN1uVjqxWhTsC0iVDuQfCC0XPnuMhHhDbizdR7YjlhaESq6kAvZXT+mVVJvYePsRMuEi9x/zQbYZmHfsQsHCcNiySAAplVY3EboRrJYsfWEvLxlcytyM6mSXCDrO/ok4YkDkkA2zgNwlU+zOuEKKP/aESB0p5mpLNgP8GPYnByyFaLP7NAJ3JR+sW4eaHwh2lw54dZhOzeqahwNL5sAwphcI5ElOUTqO6JAUneAWIgD2PpTYQPG8VtB9ga2Mact+g7bbLVZqwoAmx4MHxrVHpkrKoAemwbt2QyD5hN4G0qthzeNA0CHUpMOQlQp8uM2nGWaBCT0/3x4GJ7VTuwt3+0sICFY2L64vohAiX7AIi9uwKL9vOxBjSeLHMIFjQSNfGiSQz6e1T8D3WaK/c7zSrjOHL3x4ZgBsyoIVXkfn0MbUAGIDCprb+2xjBNFC888lvEBrWYyucv57VEjaQ7nMQTx61Rg8mko0OZ5tE5KcEW+YNl8oaYKzGRNxGzDpCg7pjfE4+Z9LUEB4RzRgGl7VMCez9F88W/6QrWP7ph13DTTujnShEBFYEa6fSqM2lBVwO5E/humyicZU5nQAzlLDA+6WVwiWisEbr8WjrT4SP/uIXAfo3Z9J20Val+p5obsqMtkwmedxhfRaja8xfqBKNlxcOf6UWaABTfOQqOY+JisKKSPaQIEYHg6qN17i4VfrlUQyElmzp9Jhv8w9s4u/mCT6AbgH9v+fpQ8QUeHUtcJVjjBgyD4JUPkrNcPmjIhCAZJyCfJR9JxE9FwesVC68VT0Duwg2oNgjiMo8ZfYxn0tjq/AleF/z8rXtwQcGrMumYXw9SVivwTJ4uuyELLVAxFXL02bWyf7YO5qBC4AMWZYF7FSDOVuihBHxgvBd4kP42Qof7CX1NJkyKLZS2oPuKrclAMy4IIwgTwalYUeRKGjg82uCqvmjyxdwmQcrD//kltFijhE19FJtGc0oV9j1CF92raYt22yC2ytUDDaSf4CXRRpsixz98dsU76yPb3pkT5WNfa3B1Sk3gXTc2L8+bAvKqC6T0bA2Npzh6PlkCN1D5OD44Qv7emEW97/VoaC9JV4AWf0X9eeq++4JiTPOxlE0Y2zI7+oYTg7KC4k/4RtBuAgXnEAY+/f03fg+epMF9jEvmm6xygc0tICR2fDL9Jp2v54tdtAuuhOO/Jp/xD3ekFr7W62YRy+eAJlq0899WjIsKYwO1txuvUfpJp+DOi9sT1IVztAg39M7K9/YvFvM3L0QZsNtBTglOBnTzuBtY2WHA6vUJRL0UsYSdoo2ehCm/C5x63n49/vWyTOl2VlNxV9MthjSJ8OGAYE2KRCm/vejQIASRQzX/WxUnppK9Q0Ap6M6bEL0FVzHi0WQ65fJ2wMIYnAD51v4hVJIBC8TOuplkRmRhItAL/7zbPvOzFIJeylcslfjJTa6Kk6HzXEYXt7PsvUCFXTJrX9TlH06l432Vc6p7qk8HIhTsaSp7GS2w2DpzHt9ym1p6xfuHvl5Nr+7HLV9HP/frO3cAYzvsxKcAADPcnSdmZlDbFH5Q4opLpeg4sU5ncWbYujZl4B8/UQio2G/lDCx27r3l4PVgPWuNeS7V/ttRTdHu9lSurO5pfRRXZYxWl4NWi/PZFzfbL0EEqwdMeOhJsjQD0HEholFkoYauehQR1cRk06EbsmD4wJKt1Bz6IzVzPnQTglRhDG2El/ZH+eC/RCSY5QVlW0cmOKBV/ZnAA/HI1NcSdWA9rrulxaj1lTs43umki87OiO/H5ezUZtwCcVVbjWcIer9vJwVlQZ+CHvmAjgGmWPgjx9qpMJkLUgNrlbgLb+2UOA/EZ/AMluWRkxbNlpGgokIW5Nz57S1zQJJ2XUqEuTsvD6/WBF0JFsOlXCydNxWaGenonabVVboaghz2RIy4xbDe5Lq2tvFLmyuyoYOdGGvqRVJ/HOQpR7TBRKf/xQF9gM/ujT0zgOs6J/AVOGDPg9T0qJNOGNv8sflCYYxKWkozFYYBpGNgTBCPipmBPEBwIFrOnW63SZJU9gQCDAg97ZQTOu+UcepRpGgV4xAI0CUatKtHvZBsmZ7gGVqEKKyDQ/M0N48tFp5HjsmLlYICdcELGF+vaIQsz0BFRq+8G8i/JOikTtD4tLhOz9mmv/EZlfzrPAh3HCa8yLrHHtbLDyDSsm5wrNTLnNEOPjUX4Hsjk13K2r43r4dX7FEWjdQ4uGGoMnYVsyJK2V39KcnAyEES1BTdFd0xerdGOxH6DYDasLKlQLGE6O40aHIBicFQiK9FQBAB9Ywqr/Im+eZo8XOGTZbnRe9/WbINBULJW5Zzm1LnCR6A62wnePjrvP0eKpE4Rm5XeTMnDvNBrJ3gp8CpztEmn/5JaPQUJLQeFsnroUyyZPKy/F02cqBx+BFlw0BURWcNOrY4C1+36qyb/CMr51LfF6srZMq+lt7bU/cq7/FDVHQSrSTnsPdwpN18jkE1yyWut8Pn0ADM7l7SkjL8/2tisoAr7rAc6NWGvvHezMkMdroiBVt+HPIo0642ZlCfxgbiulugMouqlsbkwUQQ52ISDKHPCjELgTrLaQHa91hjweTEGlmos/iC2clvVOLo/+sk1wIS3tGDOw310eM2ni6e4L6p9Q9bXjYY/s4FQUMtnj11OK1rm4L5IIWRJ55+1XtkG+7NGfuYXjRLjIWtm1VkUWjcRodfCFP1e4vKDvKGmeFYVailda9zl9pXtd3YL3hxQzG7ftdsX7VF3y9t3usTE49W5n7z3fhL9ODyupp5k7p58oKD34+vFyfYDJd30el+v83NWTVx6Ohpx+tNr1B31fkxr4jKunTUGF9PXrW8iC6pOPYY7EcIuy4Jthj2Q6vbh3dGWA+2yFc1zAAF27GOpNX+bvvLKMlWqxwkfUMVysrZFVF81YZvreGbK9tA8JCBIux38ZVmJF083fqaF+/Ja81Ca7T7YI9cL4+mveAiKLM8ZZgXC47sMD4uNqyjfLv8LpoeLDmIacSVInyWuDOGgwGnaqSwhH2oKNGg4i87GxXPNrj5G/8amgrd6GlNk4sOsE8TEQhhqIS9jYIeS86jykfTQNy72yd4ceJl87UnIfyNkFrct5+qbq81UlF3rOdMgPYBAjXT+jWIH0y+xG+X9SoB8+hUUwtbVAz0+otVQrzq/ZZs54+onp3FO7bDknqz0VHcW4p8vBythnLcdxBB4CwRvSVcgF02SMcJy8AcZdYToqkS2P01cg8D4zGIO7LobgxXM4euRS2ocrYTFwT4YEL+6hVPp5zcJPyok2yLRl6Fd4JoT4QsNV1hn7sJcONgo5aYXdawSEd8OhPJwBdH/OxJCJTxOYzINmWUZDcXa9ZWicefoSH1Tr6t4EB+lkMxFoXLLVCWYaQhYydhk1U5jbA93RHhLWTDRdS1/R9ZQDO6++oMb9/GwYRT9GQy7d+IugDF/4qnANCdRHml5jR42/nn03XytEI8wIFh1Pp/6stPOAloYg2mzVgguvebWa3fpfKR0rK8ZjGfaqtTQtex2WwwojFRUBbK21jzDnjFn8h6n0r8JgVaaGY7LZaP7jGaiTg7PRP6s5TnaGyy2twmkqui6NGHKT9PNAGpHRnQIjt5S64PwYu2jLwnTvawdodjfiO6fd72f6PtMHfutSR9jBUCmcig+qTlALx9JnZr+mPWycOJemrYbj8cVD3rFvRhzM+b/VQRNsQDPaf3090UL+yDzRV28JazGtvPOr4hPjE8LhtDTrVpkFW/iDAx33R7f4ycKQxyFmvEyvusFzvh5HafZiS5PgnbAMHWVMY7UqbXJ0na6L9OR9yryTOFmRf0wdhIgASjbtRHpJVaat7N6qYolfLJS/SOjcPtOrbkpipIXPz0kvIhehROGgQ2hgFowPsJI6nA8c/klHELIj6Jpd6b1v8ekyZPisClxZoqgNDmjMBA6QIYJEWfrAxJpFPpZS4m0H/uTcBuriA4slfO+tgCddYHQsJ5vU//HZ7Z5whnIrMHRAHpadfXM/phQrYvWG659h3Ny3Iyq51KCyZrYX0PDGtLyhtvN+DUoRsr1D28icayDb7Bi7n+1HYcsCkf0/3WfGQU/3QnZQtqeRwBIUUDvYfJHroP8wS80NqbvSeCxT9DJ06aPWgs8kbmfy3Mu/sHKxPhBuAEMeiesNy+6kFA1shIfuow8Kdkvq+AFoyCpPIkvg8pPqUYZhMIWZOcLiaIfBeXtbXyKRujcT78aXROL8RoUI0O/YwuONYLXweDvZo+Mji9bTmMzQuP115UJ/mOFeb6plzCKHV97Xw03nTbB1FrHO0EA9x6qPC20n91G+Jt1YTSCjkl7GyRxix0TI3+pmPGKzQzWO5TGuiBbkFRlVF0SD3SqNfV3beptLrM6quKu1iINbnFNCzx5gaWG2ZunHeFIC5wiueeTUEaZWr7BWvm+f7mDvhw+HHB4KMz1Y4OLggJbaBW8jCWaXUUHZ/50G+qoTgt6sGVyR1KfH7hv+XT1gz07SW5H8yze9bdneLj7DhW6Ndv9swBgZ/An/7piHJdHvDTXX2r8M+Bf0StGsigJY862RoQ4JzX9ZW0xQJC+CnL0d4kS5+KIitqx00L27fQNMi+4GVGQzbc2aeBZMQDBcqWL+4A5JsfAzUAbi+/dj0yElZyhOa9CXENfEEo8lDGeSnrUWZMaT/igux5XWTgX+BVFVkKjFA1HfnaNSHQYtu2BPWoT3Lpa8P+1xAHEvF7BCTHuFpAxgMBT/YmizLqXzK2k7Rqv6q4FweGWrKfbJ0dSW+TP1YMjhzdX17JYU6FNec1C2bOhqrD39BEFVrU+w5UDSOz+/VDqR0iiUNN5d355ydHUQ7iQpkybQsoKcXgo3Vd40QLZNI78RZ9Qx/C26BFNHiNgwrR+8f1WXeSfirM0arzaRtbiQTsfs583xEHgcf7El73K/JYbF8GC+zCCljX26JGV+bTNXmvcY0ER6vTUce3KoqF/XVth0rWiL6HupYE9M3ehn935HzqUYy9C/99YeOzNK549FCphtpWAFsolOwG9hTMR21+WYESQVO8gzIJfNed3ny+P183WjUG8qL8Km5Taq7wyTklSiPXpXsDdxAIx7WFaRDw/dme3Fx7hviUrhB2RBfCorQeHnXkdvqCNKmUa4hRWvs8uvqMle+fYfW2iX+eQQvJ0OcCQe0hTSzBaaqDjHmGbGb9ZxCveYXcg2osTKP82zhqG36Yz80rurIOqN1CgUojc263mV5qO4BS5WvxyfNAPaxgf10TaapwEHvTvzgi6IigAM6bJWHYLEhJSheKKz6fG9Bq+zswui2Zb6Qc6gmBbIDTR5btiHN0qfyejO6hKg9nj9h41yyT2QN+qsKWyO9mKduyinwLXN6gDvcytPw/WVP7v7bsZs8lPWcKMeF0TMhf6P94NDLSGpU/yQarKPJzItf6MpmgogL2TPUfxTtPz5gSAC25XJOQinv0qh9SPkoOd/qzc1t4clSn2+47x3mwY8Y2lX89HeECcIP7qFqjP48lHLaTXddmVboVTig/QlYzMYRRm++BEecAGcXr45bKAtAQn5/60reWu6RigHpZoGdr6VS7dz/X6VS4yJe0yXEuuE5egUURwrstMaJsXZER0A7uP57+NPMDjJ/Q4ZtNRCAshJgSRKZjHTrB6ncQXtr4SCJH1JB9LCYmwqLhpP4HoBCeKwfh/lVZHi/s3pxipBjPyoWxcirPgN4N5B/o1C0U86LbciT31XeiOMlTkMRqFhzo14Sc/fzPS2aCUcILHYob16MtdlYCPwNN/+q34H35JaXsVmhWe9dd2PRq5GRWQslBy4QMjUjTsFDnDOLY8J75i3WdyYUZIl58VNDI3laNW2BJs+pUaqhWg5HuRvBb51ivyWs5sF0h1HgokN6s/lVAd1Li7PI/hdpuGsKCQyAZgGlU9fxP4OVVW5EctRQr3CIdU8KIKYhqOOu2weuMkqP82rhFbdd7+oS6T0qh5pr/x3VqTduyfJk2eadhDcuBoqhMdMZ0xLcA3Io+x6IQDhmesBIdq5qG/Tgbe8b6Ou/uARcTxka4QeFRmq8lw3SAHFFHce9oaUQCaIegr7RXallivDNPRXiHisasfdYa2Dsj0vLiWgKwgw5+m9OxZxe+aezgsZdV3WlCMwUQPLsoDXXysmeU1FNZITbdgGKuSe4hZJKB0BP0OUX+SJMNXRz+mUu8LWavZVUDyqeBjDeNpMvdfIR5pLYCbHVQo826ZpAaIYjiAdaYzzVLMwbg1+lvOeQSQ9ZuoxNHum5IGDSxr8ngD5gP4/Fh0EY6y9oxrCaKhSuccZk9RJJMB2SMWEt0efY6SBR63baRsVIoEUd52Bmpx020zVmBCYKU5g307cExey/ODy4v+h8K0v1B5I1d2KiXrQ7MlYfo6+XBsxauQj/6X/T14Vh84sEp2zkhtCkpOfi06zptaLC7iZmmb/bWtVMxtue9ye4CMvb0s3L4nI2y4e+r8372TExJ6qt5O/pQtJeK/gx8Z4IVnTT9T2/9FOGqBrz75PILqqy8GkBtkKQZk81COKzwFsdq73f/GOomGNgOROvAnqhtCIC2qbnQUJQkPSNPXmojthNzZvxoJYtDTc++DdzauxpOesHigvGVC7y7Yh1dy7LXotyT9PLtbsKscMwHkMySK3azjypcIHzvMAkQUTPVt4aSn1A/Y+0xrMlFSKva7KAdo39NlZdA/uleeE2LP+UqVTTQXNkd0zbFM1ZAPBfykop5990/DHmD4jhEKYXC7IAd57eTHzSI6q3bTyMApA6ouMnCo5uMpo/Pfk2edIddqb44u537aNrkedNusgqN6OgQ/FB/Fj0x3itNVjnRYrM9q/z00LcwQwAJ6ACl9DRVNeVT2PntVu6RnjLf8GU6wyXO5i6rDO7i4w94IZAILzOXCOOv8OuNUuZ+QaXFFDGIuOIaIPfB9Nt26KNtvV5irNdJaX5L6Ieg60lGySLVdt9CYKj9X4ssh/PQtuahaffkKuXkBFYrZGowjY22d2vdTmWoqduHZVyxL1PBsMmcXdRzt1QDCz6KNh1sUbsQzwvoZp7/26jMUzTUkRdRBk2iZhpkQTENVfHrO0Fmg8qsZnqJkTjeCj4e2TUo1eODp8sg2wTiZnEuAHfL6W7TZjRNEEMjHw7woLi37QX0xYK3ix9h4Nb1tvSWSGZfTULev7fTCvCbsAPOLBQuPDgrQxnICqM4OUbtVj4eKRmo78GJFteWTeVhrPbLELOBV19BGuqgWoh/6FveaXQmDwRW65G68GG4yAXAxDTnYrOvZnZWawwLNm4lLQBOOozUW3lEELGUlgZ6/jQh535ymqqNxtKVMAzdyINSRpZL7ulYKnvfnuCQrm+DzlZCXcSNakh7JjXeCXFvOwcOFLwtjpKcwmt8xZK9Enj/4Vqj8BPpvnQCc3eYdLnIWIqRfnGmYK73NzzCkLwgkx3VoUbPG/cYNLpO0nU05jxzEjHWooz1yHOokpupsSxD4+L35x256qd+7eRLAzdCvbOzfqLHQwZ19mkgPqc53HZraxPJUO5aRAP5Ani1+ra1c6Ij4tNUlpNmjnK+hOi5NjjEHQZWszPvHcq1DJUgowh7ekrbsir2VSf8k0j5bRhgLftu0DZohCJnItoxU01kp40stf245NskgyDQd8VLP/aEvBuSOwXA4EOxzW7C4wdyyvvJXX6iTmiTHUEDoTz1kIpCEfmaIFYx1DNYfiGMEcPP+guqZA32NPwr7VhHceQRFr2iA/m6I+cp2L0Uoxk4EnQFUjmO0+X1qY9R/2EMb5WRS15a/ngdoTwiAl3vcZ79HD64VN0rCbU6vX5buRO4+cO/sUuuluuo2ux5WySy4JVPk0HQ36bMi/OGU2M+xGw0wXoWw23vWO8+FaJkuwNiKs2YM/DiRJ2kopHP7+pYUc+/vU7xlfkRZyUOhbXB/3Jv3Kv90qis+iPR1ukLgVBR+G2MTYcODLAVeHZ8HXxeedwkeSGHYUKWyh4zfxO4QjZthHJ/6sueLo",FID="0871718bd3b02a0d3779acb3";let PW=null,P=null;
 const b2u=b=>Uint8Array.from(atob(b),c=>c.charCodeAt(0)),u2b=u=>{let s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s)};
 async function dk(pw,salt){let k=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},k,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
 async function decText(pw,b){let r=b2u(b);return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:r.slice(16,28)},await dk(pw,r.slice(0,16)),r.slice(28)))}
 async function encText(t){let s=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),c=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},await dk(PW,s),new TextEncoder().encode(t)));let o=new Uint8Array(28+c.length);o.set(s);o.set(iv,16);o.set(c,28);return u2b(o)}
-async function unlock(pw,remember){P=JSON.parse(await decText(pw,ENC));PW=pw;if(remember)localStorage.setItem('rv-hub-pw',pw);document.getElementById('gate').remove();
-// D-20261013-2305-books：神明旧章入口以只读模式打开，锁定/打回仍可见。
+async function unlock(pw,remember){P=JSON.parse(await decText(pw,ENC));PW=pw;if(remember)reviewStorage.setItem('rv-hub-pw',pw);document.getElementById('gate').remove();
 P.readOnly=new URLSearchParams(location.search).get('readonly')==='1';
 document.title='文枢 · '+P.title;document.getElementById('hdt').textContent='文枢 · '+P.book+'·'+P.title;let sc=document.createElement('script');sc.textContent=document.getElementById('main').textContent;document.body.append(sc)}
 document.getElementById('gf').onsubmit=async e=>{e.preventDefault();let m=document.getElementById('gm');if(!window.crypto||!crypto.subtle){m.textContent='浏览器不支持解密（需 https）';return}m.textContent='解密中…';
 try{await unlock(document.getElementById('gp').value,document.getElementById('gr').checked)}catch(x){m.textContent='密码不对'}};
-(async()=>{let h=new URLSearchParams(location.hash.slice(1)).get('k');if(h){try{await unlock(h,true);history.replaceState(null,'',location.pathname+location.search);return}catch(e){}}let s=localStorage.getItem('rv-hub-pw');if(s){try{await unlock(s,true)}catch(e){localStorage.removeItem('rv-hub-pw')}}})();
+(async()=>{let h=new URLSearchParams(location.hash.slice(1)).get('k');if(h){try{await unlock(h,true);history.replaceState(null,'',location.pathname+location.search);return}catch(e){}}let s=reviewStorage.getItem('rv-hub-pw');if(s){try{await unlock(s,true)}catch(e){reviewStorage.removeItem('rv-hub-pw')}}})();
 </script>
 <script type="text/plain" id="main">
 const D=P.paras,DECS=P.decisions||[],K='rv:'+FID+':'+P.fp,DK=K+':dec',TITLE=P.title,BOOK=P.book,CH=P.ch,REPO='https://github.com/r42hgghpkz-lang/review/issues/new';let WVSEL=null,A=[],DEC={},cur=null,pend=null;const $=i=>document.getElementById(i);
 const m=$('m'),sd=$('sd'),st=$('st');
-function loadDec(){try{DEC=JSON.parse(localStorage.getItem(DK)||'{}')||{}}catch(e){DEC={}}
+function loadDec(){try{DEC=JSON.parse(reviewStorage.getItem(DK)||'{}')||{}}catch(e){DEC={}}
 let mig=false;for(let k in DEC){if(typeof DEC[k]==='string'){DEC[k]={choice:DEC[k],confirmed:true};mig=true}}if(mig)saveDec()}
-function saveDec(){try{localStorage.setItem(DK,JSON.stringify(DEC))}catch(e){}}
+function saveDec(){try{reviewStorage.setItem(DK,JSON.stringify(DEC))}catch(e){}}
 function apOf(d,o){let a=(d.applies||{})[o];return a&&a.apply!=null?a.apply:null}
 function apHint(d,o){let a=apOf(d,o);return a==null?'⚠ 此项无落地句（编辑需补）':(a==='='?'正文不改':'将随锁定改正文为：「'+(a.length>60?a.slice(0,60)+'…':a)+'」')}
 function entryOf(d){let e=DEC[d.id];if(e==null)return null;if(typeof e==='string')return{choice:e,confirmed:true};return e}
@@ -115,7 +397,7 @@ function isConfirmed(d){let e=entryOf(d);return!!(e&&e.confirmed)}
 function pendingDec(){return DECS.filter(d=>!isConfirmed(d)).length}
 function confirmedDec(){return DECS.filter(d=>isConfirmed(d)).length}
 const TASTE=P.taste||[];function tastePending(){return DECS.filter(d=>TASTE.includes(d.id)&&!isConfirmed(d))}
-function updDecBanner(){let bar=$('decbar'),tp=tastePending();if($('lk')){$('lk').disabled=tp.length>0;$('lk').title=tp.length?'口味分歧待拍板：先在下方选定后才能锁定':''}if(!DECS.length){bar.innerHTML='';return}if(TASTE.length&&tp.length){bar.innerHTML='<b style="color:#c0392b">【待拍板】口味分歧 '+tp.length+' 项未选（'+tp.map(d=>d.label).join('、')+'），选定前不能锁定</b>';return}let p=pendingDec(),c=confirmedDec();bar.innerHTML=p?'<b>待确认 '+p+' 项</b> · 已确认 '+c+' 项 · 共 '+DECS.length+' 项；确认后随锁定/打回一并提交':'已确认 '+c+' 项 · 随锁定/打回一并提交'}
+function updDecBanner(){let bar=$('decbar'),tp=tastePending();if(!DECS.length){bar.innerHTML='';return}if(TASTE.length&&tp.length){bar.innerHTML='<b style="color:#c0392b">【待拍板】口味分歧 '+tp.length+' 项未选（'+tp.map(d=>d.label).join('、')+'），选定前不能锁定</b>';return}let p=pendingDec(),c=confirmedDec();bar.innerHTML=p?'<b>待确认 '+p+' 项</b> · 已确认 '+c+' 项 · 共 '+DECS.length+' 项；确认后随审阅一并提交':'已确认 '+c+' 项 · 随审阅一并提交'}
 function decEl(d){let box=document.createElement('div');box.className='dec';box.dataset.id=d.id;
 function paint(){box.innerHTML='';
 let lab=document.createElement('div');lab.className='dec-lab';lab.textContent=(d.major?'重大决策 · ':'待决策 · ')+d.label;
@@ -144,15 +426,15 @@ updDecBanner();
 (function(){let W=P.waivers||[];if(!W.length)return;let bx=document.createElement('div');bx.className='dec';
 W.forEach(w=>{let st=w.stale?'待特批':w.status;let r=document.createElement('div');r.className='dec-lab';r.textContent='特批 · '+w.gate+'门禁｜'+st+'｜当前 '+w.current+' ／门限 '+w.limit+'｜理由：'+(w.reason||'');bx.append(r);
 if(st=='已批'){let s2=document.createElement('div');s2.className='dec-rec';s2.textContent='特批·'+(w.source||'')+(w.legacy_seed?'（历史种子，可点下方「批准」补批留痕）':'');bx.append(s2)}
-if(st!='已批'||w.legacy_seed){let a=document.createElement('div');a.className='dec-act';[['批准','特批批准'],['拒绝','特批拒绝']].forEach(([t,ac])=>{let b=document.createElement('button');b.type='button';b.className='dec-btn';b.textContent=t;b.onclick=e=>{e.stopPropagation();if(confirm('确认'+t+'特批「'+w.gate+'」？只绑定本版正文，改正文即失效。')){WVSEL=w.id;submit(ac)}};a.append(b)});bx.append(a)}});
+if(st!='已批'||w.legacy_seed){let a=document.createElement('div');a.className='dec-act';[['批准','特批批准'],['拒绝','特批拒绝']].forEach(([t,ac])=>{let b=document.createElement('button');b.type='button';b.className='dec-btn';b.textContent=t;b.onclick=e=>{e.stopPropagation();if(confirm('确认'+t+'特批「'+w.gate+'」？只绑定本版正文，改正文即失效。')){WVSEL=w.id;document.getElementById('review-submit').click()}};a.append(b)});bx.append(a)}});
 m.prepend(bx)})();
 const CHG=Object.keys(PD).map(Number).filter(n=>n>0).sort((a,b)=>a-b);
 const NAV=[...m.querySelectorAll('p,.delp')].filter(e=>e.classList.contains('delp')||PD[e.dataset.n]).map(e=>e.id);
-let CMP=localStorage.getItem('rv-cmp')!=='0';document.body.classList.toggle('cmp',CMP);
+let CMP=reviewStorage.getItem('rv-cmp')!=='0';document.body.classList.toggle('cmp',CMP);
 function toggleOld(n){let p=$('p'+n),pd=PD[String(n)];if(!p||!pd)return;let nx=p.nextElementSibling;if(nx&&nx.classList.contains('oldbox')){nx.remove();return}let b=document.createElement('div');b.className='oldbox';let l=document.createElement('span');l.className='dl';l.textContent=pd.add?'原文：（本段为新增，旧版无）':'原文（旧版）：';b.append(l,document.createTextNode(pd.add?'':pd.old));b.onclick=e=>{e.stopPropagation();b.remove()};p.after(b)}
 let ci=-1;
 function markChg(){CHG.forEach(n=>{let p=$('p'+n);if(!p)return;p.classList.add('chg');if(!p.querySelector('.chg-badge')){let b=document.createElement('span');b.className='chg-badge';b.textContent=PD[String(n)].add?'新':'改';b.title='展开/收起原文';b.onclick=e=>{e.stopPropagation();toggleOld(n)};p.append(b)}})}
-function setCompare(on){CMP=on;document.body.classList.toggle('cmp',CMP);try{localStorage.setItem('rv-cmp',CMP?'1':'0')}catch(e){}let b=$('cmpbtn');if(b){b.textContent=CMP?'相对上一版 · 对比中 ✓ · 切到只看新文':'只看新文 ✓ · 切到相对上一版对比';b.setAttribute('aria-pressed',String(CMP))}if(!CMP)document.querySelectorAll('.delp.chg-focus').forEach(e=>e.classList.remove('chg-focus'))}
+function setCompare(on){CMP=on;document.body.classList.toggle('cmp',CMP);try{reviewStorage.setItem('rv-cmp',CMP?'1':'0')}catch(e){}let b=$('cmpbtn');if(b){b.textContent=CMP?'相对上一版 · 对比中 ✓ · 切到只看新文':'只看新文 ✓ · 切到相对上一版对比';b.setAttribute('aria-pressed',String(CMP))}if(!CMP)document.querySelectorAll('.delp.chg-focus').forEach(e=>e.classList.remove('chg-focus'))}
 function jumpChg(dir){if(!NAV.length)return;let before=ci;ci=ci<0?(dir>0?0:NAV.length-1):(ci+dir+NAV.length)%NAV.length;let el=$(NAV[ci]);if(!el)return;let reveal=el.classList.contains('delp')&&!CMP;if(reveal)setCompare(true);document.querySelectorAll('.chg-focus').forEach(p=>p.classList.remove('chg-focus'));el.classList.add('chg-focus');el.tabIndex=-1;el.focus({preventScroll:true});el.scrollIntoView({behavior:'smooth',block:'center'});let cur=$('chgcur');if(cur)cur.textContent=(ci+1)+'/'+NAV.length;let wrapped=before>=0&&((dir>0&&before===NAV.length-1)||(dir<0&&before===0));if(wrapped||reveal)flashStatus((wrapped?(dir>0?'已回到第一处改动':'已回到最后一处改动'):'')+(reveal?(wrapped?' · ':'')+'删除段已切到相对上一版对比':''))}
 function setupChgbar(){let bar=$('chgbar');if(!NAV.length){bar.classList.remove('show');bar.innerHTML='';return}
 bar.classList.add('show');bar.innerHTML='';let lab=document.createElement('b');lab.textContent='相对上一版 · 改动 '+NAV.length+' 处'+(DELS.length?'（含删除 '+DELS.length+' 段）':'');lab.style.cursor='pointer';lab.title='跳到第一处';lab.onclick=()=>{ci=-1;jumpChg(1)};
@@ -163,19 +445,9 @@ let tg=document.createElement('button');tg.type='button';tg.id='cmpbtn';tg.oncli
 let hint=document.createElement('span');hint.style.color='var(--mu)';hint.textContent='点「改／新」看上一版原文；点正文写批注';bar.append(lab,cur,prev,next,tg,hint);setCompare(CMP)}
 markChg();setupChgbar();
 const txt=p=>{let n=+p.dataset.n;return(typeof AE!=='undefined'&&AE[n]!=null&&!p.classList.contains('aeorig'))?AE[n]:(D[n-1]||'')};
-const enc=o=>btoa(unescape(encodeURIComponent(JSON.stringify(o)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-const dec=h=>JSON.parse(decodeURIComponent(escape(atob(h.replace(/-/g,'+').replace(/_/g,'/')))));
-function sync(){let o={v:Date.now(),a:A};try{localStorage.setItem(K,JSON.stringify(o))}catch(e){}
-showStatus('✓ 批注已保存到本机 '+new Date().toTimeString().slice(0,5))}
-function load(){let h=null,l=null;try{let m=location.hash.match(/n=([\w-]+)/);if(m)h=dec(m[1])}catch(e){}try{l=JSON.parse(localStorage.getItem(K)||'null')}catch(e){}
-let o=[h,l].filter(x=>x&&x.a).sort((x,y)=>y.v-x.v)[0];A=o?o.a:[];st.textContent=A.length?'✓ 已载入':'';if(o)sync();render()}
-function plain(){return A.slice().sort((a,b)=>a.n-b.n).map(x=>(x.n===0?'【全文批注】':'¶'+x.n)+'｜'+x.q.replace(/\s*\n\s*/g,' ')+'｜'+x.c.replace(/\s*\n\s*/g,' ')).join('\n')}
+function sync(){review.save(A)}
 function boxCopy(t,label=''){let b=$('cbx');b.value=t;b.style.display='block';b.focus();b.select();b.setSelectionRange(0,t.length);showStatus((matchMedia('(max-width:900px)').matches?'长按复制':'按 Ctrl+C 复制')+label+'，点空白关闭',2500)}
 function legacy(t){let ta=document.createElement('textarea');ta.value=t;ta.setAttribute('readonly','');ta.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.append(ta);ta.select();ta.setSelectionRange(0,t.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();return ok}
-async function copyAll(){if(!A.length){st.textContent='还没有批注';return}let t=plain();
-try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return done('clipboard')}}catch(e){}
-if(legacy(t))return done('execCommand');boxCopy(t)}
-function done(w){st.textContent='✓ 已复制 '+A.length+' 条';window.__copied=w}
 function bodyPlain(){return D.map((t,i)=>(typeof AE!=='undefined'&&AE[i+1]!=null)?AE[i+1]:t).join('\n\n')}
 async function copyBody(){let t=bodyPlain();if(!t){st.textContent='没有正文';return}
 try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);showStatus('✓ 已复制正文 '+D.length+' 段',2500);window.__copiedBody='clipboard';return}}catch(e){}
@@ -184,8 +456,8 @@ boxCopy(t,'正文')}
 function dl(name,text,type){let blob=new Blob([text],{type:type+';charset=utf-8'}),u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;a.rel='noopener';a.style.display='none';document.body.append(a);a.click();setTimeout(()=>{a.remove();URL.revokeObjectURL(u)},4000)}
 /* D-20261013-2305-books：精校选择独立保存在 rv:FID:fp:polish。 */
 const PK=K+':polish';let PL={items:{},choice:null};
-try{let saved=JSON.parse(localStorage.getItem(PK)||'null');if(saved&&saved.round===(P.polish||{}).round)PL=saved}catch(e){}
-function savePolish(){try{localStorage.setItem(PK,JSON.stringify({...PL,round:P.polish.round}));return true}catch(e){st.textContent='精校选择未能保存到本机，请释放浏览器空间后重试';return false}}
+try{let saved=JSON.parse(reviewStorage.getItem(PK)||'null');if(saved&&saved.round===(P.polish||{}).round)PL=saved}catch(e){}
+function savePolish(){try{reviewStorage.setItem(PK,JSON.stringify({...PL,round:P.polish.round}));return true}catch(e){st.textContent='精校选择未能保存到本机，请释放浏览器空间后重试';return false}}
 function polishSignature(review){return JSON.stringify(review)}
 function buildPolishReview(){let p=P.polish;if(!p)return null;
 let items=p.items.map(x=>({...x,pick:(PL.items||{})[x.id]}));if(items.some(x=>!['accept','reject'].includes(x.pick))){alert('请逐项采纳或退回，也可点整章采纳／全部退回。');return null}
@@ -214,7 +486,7 @@ if(u.length<=7000){window.open(u,'_blank')||(location.href=u);st.textContent=tip
 let w=window.open(REPO+'?title='+encodeURIComponent(title),'_blank'),ok=false;try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(body);ok=true}}catch(e){}
 if(!ok)ok=legacy(body);if(!ok)boxCopy(body);st.textContent=tip+(ok?'已复制密文，粘贴后点 Submit 提交精校结果':'请复制密文，粘贴后点 Submit 提交精校结果');if(!w)location.href=REPO+'?title='+encodeURIComponent(title)
 }catch(e){showStatus('提交失败；本机草稿与选择仍在，请重试',2500)}finally{setSubmitting(false)}}
-/* D-20261013-2256-oneshot：解锁后用加密包内凭据直提；状态提示不改当前正文／草稿的原指纹。 */
+/* D-20261013-2256-oneshot：解锁后用加密包内凭据直提；状态提示不改当前正文／草稿的原版本。 */
 let submitting=false,LAST_ISSUE=null,statusTimer=null,statusBusy=false;
 let statusUntil=0;
 function showStatus(message,holdMs=0){if(!holdMs&&Date.now()<statusUntil)return;st.textContent=message;statusUntil=Date.now()+holdMs}
@@ -229,52 +501,26 @@ function stopStatusWatcher(){if(statusTimer!==null)clearInterval(statusTimer);st
 async function refreshStatus(){if(statusBusy||!LAST_ISSUE)return;statusBusy=true;
 try{const r=await fetch(location.href,{cache:'no-store'});if(!r.ok)return;const match=(await r.text()).match(/const ENC="([^"]+)"/);if(!match)return;
 const fresh=JSON.parse(await decText(PW,match[1]));if(fresh.status===P.status&&fresh.fp===P.fp&&(fresh.polish||{}).state===(P.polish||{}).state)return;
-$('meta').textContent=(fresh.status||'')+' · 指纹 '+fresh.fp;st.textContent='✓ 流水线已更新：'+(fresh.status||'')+'（指纹 '+fresh.fp+'）· 点刷新看新正文';
+$('meta').textContent=(fresh.status||'')+' · 版本 '+fresh.fp;st.textContent='✓ 流水线已更新：'+(fresh.status||'')+'（版本 '+fresh.fp+'）· 点刷新看新正文';
 let b=$('status-refresh');if(!b){b=document.createElement('button');b.id='status-refresh';b.type='button';b.textContent='刷新';b.onclick=()=>location.reload();st.after(b)}
 }catch(e){}finally{statusBusy=false}}
 function startStatusWatcher(num){LAST_ISSUE=num;stopStatusWatcher();statusTimer=setInterval(refreshStatus,15000)}
 window.addEventListener('pagehide',stopStatusWatcher);
 window.addEventListener('pageshow',()=>{if(LAST_ISSUE&&statusTimer===null)startStatusWatcher(LAST_ISSUE)});
-async function submit(action){if(P.readOnly||submitting)return;let _ae0=(typeof AE!=='undefined')?Object.keys(AE).length:0;if(action=='打回'&&!A.length&&!_ae0){alert('打回请先写批注（点段落或选中文字）。');return}
-if(action=='作者改动'&&!_ae0){st.textContent='没有待提交的改动';return}
-if(action=='批注'&&!A.length&&!_ae0){st.textContent='还没有批注或作者改动';return}
-if(action=='微调')action='微调锁定';
-let aeNs=(typeof AE!=='undefined')?Object.keys(AE).map(Number).sort((a,b)=>a-b):[];
-if(action=='锁定'&&aeNs.length)action='微调锁定';
-if((action=='锁定'||action=='微调锁定')&&tastePending().length){alert('【待拍板】口味分歧未选：'+tastePending().map(d=>d.label).join('、')+'\n请先在决策点里选定，再锁定。');return}
-if(action=='微调锁定'){if(!aeNs.length){alert('没有待提交的微调');return}
-if(!confirm('将落改这 '+aeNs.length+' 段并锁定这一版？\n'+aeNs.map(n=>'¶'+n+'：'+D[n-1].slice(0,14)+'… → '+AE[n].slice(0,14)+'…').join('\n')+(DECS.length?'\n\n决策将落正文：\n'+DECS.map(d=>'· '+d.label+'＝'+choiceOf(d)+' → '+apHint(d,choiceOf(d))).join('\n'):'')+'\n\n落稿前核 sha／原文，对不上拒绝不硬改。'))return}
-else if(action=='锁定'&&!confirm('确认通过并锁定这一版？'+(DECS.length?'\n\n决策将落正文（编辑执行 apply_decisions，未落地不得发布）：\n'+DECS.map(d=>'· '+d.label+'＝'+choiceOf(d)+' → '+apHint(d,choiceOf(d))).join('\n'):'')))return;if(action=='打回'&&!confirm('确认打回？共 '+A.length+' 条批注'+(aeNs.length?'＋'+aeNs.length+' 段作者改动':'')+'会一并提交。'))return;
-let decisions=DECS.map(d=>{let c=choiceOf(d),a=apOf(d,c),k=((d.applies||{})[c]||{}).keys||[];return{id:d.id,label:d.label,choice:c,confirmed:isConfirmed(d),apply:a,keys:k}});
-if((action=='锁定'||action=='微调锁定'||action=='打回')&&DECS.length&&pendingDec()){if(!confirm('还有 '+pendingDec()+' 项待确认（将按已选或默认项提交）。仍要'+(action=='打回'?'打回':'锁定')+'？'))return}
-let payload={v:1,action,book:BOOK,ch:CH,fid:FID,fp:P.fp,time:new Date().toISOString(),notes:so().map(x=>({n:x.n,q:x.q,c:x.c,t:x.t})),decisions};if(action=='打回'&&aeNs.length){payload.sha=P.sha||'';payload.edits=aeNs.map(n=>({book:BOOK,ch:CH,n,old:D[n-1],new:AE[n],sha:P.sha||''}))}if(action=='微调锁定'){payload.sha=P.sha||'';payload.edits=aeNs.map(n=>({book:BOOK,ch:CH,n,old:D[n-1],new:AE[n],sha:P.sha||''}))}if(aeNs.length&&!payload.edits&&!action.startsWith('特批')){payload.sha=P.sha||'';payload.edits=aeNs.map(n=>({book:BOOK,ch:CH,n,old:D[n-1],new:AE[n],sha:P.sha||''}))}if(action=='作者改动'){payload.notes=[];payload.decisions=[];payload.migrated=MIG.length}if(action.startsWith('特批')){payload.waiver=WVSEL;payload.notes=[];payload.decisions=[]}
-
-let submittedEdits=aeNs.length&&!action.startsWith('特批')?Object.assign({},AE):null;
-setSubmitting(true);try{
-let title=(action=='批注'?'批注+':action=='微调锁定'?'微调锁定+':action=='作者改动'?'作者改动+':'审阅+')+Math.random().toString(36).slice(2,8),body;try{body=await encText(JSON.stringify(payload))}catch(e){st.textContent='加密失败；本机草稿仍在，请重试';return}
-let issue=null,apiFailed=false;try{issue=await postIssue(title,body)}catch(e){apiFailed=true}
-if(issue){markEditsSent(submittedEdits);let saved=aeSync();showStatus('✓ 已提交 #'+issue.number+' · 流水线约30秒内拉取'+(saved===false?' · 本机存储失败，请保留本页':''),2500);startStatusWatcher(issue.number);return}
-let u=REPO+'?title='+encodeURIComponent(title)+'&body='+encodeURIComponent(body),fallback=apiFailed?'直提失败，已回退 GitHub；':'已打开 GitHub，';
-if(u.length<=7000){window.open(u,'_blank')||(location.href=u);markEditsSent(submittedEdits);st.textContent=fallback+(action=='微调锁定'?'点 Submit 提交微调并锁定':'点 Submit 提交');aeSync();return}
-let w=window.open(REPO+'?title='+encodeURIComponent(title),'_blank'),ok=false;
-try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(body);ok=true}}catch(e){}
-if(!ok)ok=legacy(body);if(ok){st.textContent=fallback+'已复制密文，粘贴后点 Submit 提交';alert('已复制（已加密），粘贴即可。\n在打开的 GitHub 页面正文框里粘贴，再点 Submit。')}else{boxCopy(body);st.textContent=fallback+'请长按/Ctrl+C 复制密文，粘贴后点 Submit 提交'}if(!w)location.href=REPO+'?title='+encodeURIComponent(title);if(ok)markEditsSent(submittedEdits);aeSync()
-}catch(e){showStatus('提交失败；本机草稿与选择仍在，请重试',2500)}finally{setSubmitting(false)}}
 function diffs(){let d=P.diffs||[];if(!d.length)return;let h=document.createElement('details');let sm=document.createElement('summary');sm.textContent='相对上一版改了 '+d.length+' 处'+(P.diffFrom?'（'+P.diffFrom+'）':'')+' · 正文已标改，点开看对照';h.append(sm);
 d.forEach(x=>{let r=document.createElement('div');r.className='pr';let b=document.createElement('div'),a=document.createElement('div');b.className='b4';a.className='af';b.textContent=x.b||'（无）';a.textContent=x.a||'（删去）';
 let m=document.createElement('div');m.className='mt';m.style.gridColumn='1/-1';let ns=x.ns&&x.ns.length?x.ns:(x.n?[x.n]:[]);m.textContent=ns.length?('改后 ¶'+ns.join('、')):(x.n?('改后 ¶'+x.n):'（仅删）');
 if(ns.length){m.style.cursor='pointer';m.title='跳到正文';m.onclick=()=>{let i=NAV.indexOf('p'+ns[0]);ci=i>=0?i-1:-1;jumpChg(1)}};r.append(m,b,a);h.append(r)});$('df').append(h)}
-const so=()=>A.slice().sort((a,b)=>a.n-b.n);
 function renderAllNotesBar(){let bar=$('allnotes-bar');if(!bar)return;let whole=A.filter(x=>x.n===0).sort((a,b)=>a.t<b.t?-1:1);if(!whole.length){bar.classList.remove('show');bar.innerHTML='';return}bar.classList.add('show');bar.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><b style="color:var(--ac)">本章全文批注（'+whole.length+' 条）</b><button type="button" id="an-add" style="font-size:12px">+ 再加一条</button></div>';whole.forEach(x=>{let d=document.createElement('div');d.className='an-item';d.innerHTML='<div class="an-meta"><span>【全文批注】 · '+new Date(x.t).toLocaleString().slice(0,-3)+'</span><span><button type="button" class="an-e" style="font-size:12px">改</button> <button type="button" class="an-d" style="font-size:12px">删</button></span></div><div class="an-b"></div>';d.querySelector('.an-b').textContent=x.c;d.querySelector('.an-e').onclick=()=>open_(0,x.q,x);d.querySelector('.an-d').onclick=()=>{if(confirm('删除这条全文批注？')){A=A.filter(y=>y!==x);render();sync()}};bar.append(d)});let add=$('an-add');if(add)add.onclick=()=>open_(0,'【全文批注】');}
-function render(){try{return render0()}finally{try{cbRender();renderAllNotesBar()}catch(e){}}}
-function render0(){document.querySelectorAll('p.has').forEach(p=>p.classList.remove('has'));sd.innerHTML=A.length?'':'<div style="color:var(--mu)">选中文字后点「批注」，或直接点段落。批注自动保存在本机和网址里；写完点「通过锁定」或「打回」（打回会带上批注）即可提交；若打开 GitHub 页面，请点 Submit。</div>';
+function render(){render0();cbRender();renderAllNotesBar()}
+function render0(){document.querySelectorAll('p.has').forEach(p=>p.classList.remove('has'));sd.innerHTML=A.length?'':'<div style="color:var(--mu)">选中文字后点「批注」，或直接点段落。写完点顶栏「提交审阅」。</div>';
 A.slice().sort((a,b)=>a.n-b.n||(a.t<b.t?-1:1)).forEach(x=>{let p=$('p'+x.n);p&&p.classList.add('has');let d=document.createElement('div');d.className='c';
 d.innerHTML='<span class="h"></span><div class="q"></div><div class="b"></div><div style="text-align:right"><button>编辑</button> <button>删除</button></div>';
-d.querySelector('.h').textContent=(x.n===0?'【全文批注】':'¶'+x.n)+' · '+new Date(x.t).toLocaleString().slice(0,-3);d.querySelector('.q').textContent=x.q;d.querySelector('.b').textContent=x.c;d.querySelector('.h').onclick=()=>p?p.scrollIntoView({behavior:'smooth',block:'center'}):window.scrollTo({top:0,behavior:'smooth'});
+d.querySelector('.h').textContent=(x.n===0?'【全文批注】':'¶'+x.n)+' · '+new Date(x.t).toLocaleString().slice(0,-3);d.querySelector('.q').textContent=x.q;d.querySelector('.b').textContent=x.c;d.querySelector('.h').onclick=()=>p?.scrollIntoView({behavior:'smooth',block:'center'});
 let [e,r]=d.querySelectorAll('button');e.onclick=()=>open_(x.n,x.q,x);r.onclick=()=>{if(confirm('删除这条批注？')){A=A.filter(y=>y!==x);render();sync()}};sd.append(d)})}
-function open_(n,q,ex){if(P.readOnly)return;if(typeof aeAutoSave=='function'&&$('aed').style.display!=='none'&&aeN&&!aeAutoSave())return;$('fb').style.display='none';cur={n,q,ex};document.querySelectorAll('p.sel').forEach(p=>p.classList.remove('sel'));let hp=n>0?$('p'+n):null;if(hp)hp.classList.add('sel');
-clHide();$('eq').textContent=n===0?'【全文批注】（针对本章整体的节奏、人设、情绪或改稿指示）':'¶'+n+'：'+q;$('et').value=ex?ex.c:'';tbHide();if(hp){let ht=hp.getBoundingClientRect().top;hp.appendChild($('ed'));$('ed').style.display='block';aeAnchor(hp,ht);}else{document.body.appendChild($('ed'));$('ed').style.display='block';}$('et').focus({preventScroll:true})}
-function close_(){let hp=$('ed').closest('main p'),ht=hp?hp.getBoundingClientRect().top:null;$('ed').style.display='none';document.body.appendChild($('ed'));aeAnchor(hp,ht);document.querySelectorAll('p.sel').forEach(p=>p.classList.remove('sel'));cur=null}
+function open_(n,q,ex){if(P.readOnly)return;if(typeof aeAutoSave=='function'&&$('aed').style.display!=='none'&&aeN&&!aeAutoSave())return;$('fb').style.display='none';cur={n,q,ex};document.querySelectorAll('p.sel').forEach(p=>p.classList.remove('sel'));$('p'+n)?.classList.add('sel');
+clHide();$('eq').textContent=n===0?'【全文批注】（针对本章整体的节奏、人设、情绪或改稿指示）':'¶'+n+'：'+q;$('et').value=ex?ex.c:'';tbHide();let hp=$('p'+n),ht=hp?.getBoundingClientRect().top;(hp||document.body).appendChild($('ed'));$('ed').style.display='block';aeAnchor(hp,ht);$('et').focus({preventScroll:true})}
+function close_(){review.draft(null);let hp=$('ed').closest('main p'),ht=hp?hp.getBoundingClientRect().top:null;$('ed').style.display='none';document.body.appendChild($('ed'));aeAnchor(hp,ht);document.querySelectorAll('p.sel').forEach(p=>p.classList.remove('sel'));cur=null}
 function selInfo(){let s=getSelection();if(!s.rangeCount||s.isCollapsed)return null;let q=s.toString().trim();if(!q)return null;let a=s.anchorNode;a=a.nodeType==1?a:a.parentElement;if(typeof aeInEditor=='function'&&(aeInEditor(a)||aeInEditor(s.focusNode)||aeInEditor(document.activeElement)))return null;let p=a&&a.closest('main p');if(!p)return null;return{n:+p.dataset.n,q,r:s.getRangeAt(0).getBoundingClientRect()}}
 function aeInEditor(x){x=x&&(x.nodeType==1?x:x.parentElement);return !!(x&&x.closest&&x.closest('#aed,p.ae-editing,textarea,[contenteditable]'))}
 m.addEventListener('click',e=>{if(aeInEditor(e.target))return;if($('ed').style.display=='block')return;if(selInfo())return;let p=e.target.closest('p');if(e.target.closest&&e.target.closest('.cbub,#cl'))return;if(p&&p.dataset.n&&!(e.target.closest&&e.target.closest('#tb')))tbShow(+p.dataset.n)});
@@ -285,36 +531,35 @@ $('ec').onclick=close_;
 $('es').onclick=()=>{let c=$('et').value.trim();if(!cur)return;let now=new Date().toISOString();
 if(cur.ex){if(c){cur.ex.c=c;cur.ex.t=now}else A=A.filter(y=>y!==cur.ex)}else if(c)A.push({n:cur.n,q:cur.q,c,t:now});close_();render();sync()};
 $('et').onkeydown=e=>{if(e.key=='Enter'&&(e.ctrlKey||e.metaKey))$('es').click();if(e.key=='Escape'){e.preventDefault();$('es').click()}};
-$('allnote').onclick=()=>open_(0,'【全文批注】');$('cp').onclick=copyAll;$('tx').onclick=copyBody;$('sub').onclick=()=>submit('批注');$('lk').onclick=()=>submit('锁定');$('rj').onclick=()=>submit('打回');diffs();$('meta').textContent=(P.status||'')+' · 指纹 '+P.fp;$('cbx').onblur=()=>$('cbx').style.display='none';
-$('xm').onclick=()=>dl(TITLE+'-批注.md','# '+TITLE+' 批注\n\n'+so().map(x=>'- '+(x.n===0?'【全文批注】':'¶'+x.n)+'　'+x.t+'\n  > '+x.q.replace(/\n/g,' ')+'\n\n  '+x.c.replace(/\n/g,'\n  ')).join('\n\n')+'\n','text/markdown');
-$('xj').onclick=()=>dl(TITLE+'-批注.json',JSON.stringify({title:TITLE,notes:so().map(x=>({段号:x.n,原句:x.q,批注:x.c,时间:x.t}))},null,2),'application/json');
+
+$('allnote').onclick=()=>open_(0,'【全文批注】');
+$('tx').onclick=copyBody;diffs();$('meta').textContent=P.status||'';
+$('cbx').onblur=()=>$('cbx').style.display='none';
 $('tg').onclick=()=>sd.classList.toggle('open');
-$('th').onclick=()=>{let r=document.documentElement,dk=r.dataset.theme?r.dataset.theme=='dark':matchMedia('(prefers-color-scheme:dark)').matches;r.dataset.theme=dk?'light':'dark';localStorage.setItem('rv-theme',r.dataset.theme)};
+$('th').onclick=()=>{let r=document.documentElement,dk=r.dataset.theme?r.dataset.theme=='dark':matchMedia('(prefers-color-scheme:dark)').matches;r.dataset.theme=dk?'light':'dark';reviewStorage.setItem('rv-theme',r.dataset.theme)};
 /* 作者手动微调（2026-10-13；16:03 一体）：每段「编辑」→ 本机暂存 → 「提交微调并锁定」加密进 issue（action=微调锁定）；落稿 apply_author_edits → apply_locks */
-const EK=K+':edits';let AE={};try{AE=JSON.parse(localStorage.getItem(EK)||'{}')||{}}catch(e){AE={}}let aeN=0;
-function markEditsSent(edits){try{cbMarkSent()}catch(e){}if(!edits)return;AESENT=Object.assign({},AESENT,edits);try{localStorage.setItem(EK+':sent',JSON.stringify({t:Date.now(),e:AESENT}))}catch(e){st.textContent='提交已打开；本机未能记录提交状态，请保留本页草稿'}}
+const EK=K+':edits';let AE={};try{AE=JSON.parse(reviewStorage.getItem(EK)||'{}')||{}}catch(e){AE={}}let aeN=0;
+function markEditsSent(edits){try{cbMarkSent()}catch(e){}if(!edits)return;AESENT=Object.assign({},AESENT,edits);try{reviewStorage.setItem(EK+':sent',JSON.stringify({t:Date.now(),e:AESENT}))}catch(e){st.textContent='提交已打开；本机未能记录提交状态，请保留本页草稿'}}
 function aeSync(){let r=aeSync0();try{cbRender()}catch(e){}return r}
-function aeSync0(){try{localStorage.setItem(EK,JSON.stringify(AE))}catch(e){st.textContent='本机存储失败：请复制改后文字，释放浏览器空间后重试';return false}let k=Object.keys(AE).length,b=$('aes'),lk=$('lk');b.style.display='none';
-if(k){lk.textContent='提交微调并锁定（'+k+' 段）';lk.title='一次提交：落改 '+k+' 段并锁定'}else{lk.textContent='通过锁定';lk.title=''}
+function aeSync0(){try{reviewStorage.setItem(EK,JSON.stringify(AE))}catch(e){st.textContent='本机存储失败：请复制改后文字，释放浏览器空间后重试';return false}let k=Object.keys(AE).length;
 document.querySelectorAll('main p[data-n]').forEach(p=>{let n=p.dataset.n,on=n in AE,sent=on&&AESENT[n]==AE[n];p.classList.toggle('aedit',on);if(!on)p.classList.remove('aeorig');p.title='';
 let x=p.querySelector('.aetx'),bd=p.querySelector('.aeb');if(on){if(!x){x=document.createElement('div');x.className='aetx';let ref=p.querySelector('.tx-o,.tx-n');(ref||p.lastChild).after(x)}x.replaceChildren();String(AE[n]).split('\n').forEach(line=>{let d=document.createElement('div');d.className='aetx-p';d.textContent=line;x.append(d)});
 if(!bd){bd=document.createElement('span');bd.className='aeb';bd.onclick=e=>{e.stopPropagation();p.classList.toggle('aeorig');aeBadge(p)};x.after(bd)}aeBadge(p,sent)}});
-let u=aeUnsent(),c=$('aecnt');c.style.display=k?'inline-block':'none';c.dataset.unsent=String(u>0);c.textContent=u?'未提交改动 '+u+' 处':(k?'改动 '+k+' 处已提交·待落正文':'');c.title=u?'仅存本机，尚未提交；全部改完后点「提交微调并锁定」／「打回」／「提交批注」，一次带上所有改动':'已提交；本机草稿保留到流水线落正文';return true}
+let u=aeUnsent(),c=$('aecnt');c.style.display=k?'inline-block':'none';c.dataset.unsent=String(u>0);c.textContent=u?'未提交改动 '+u+' 处':(k?'改动 '+k+' 处已提交·待落正文':'');c.title=u?'仅存本机，尚未提交；全部改完后点「提交审阅」，一次带上所有改动':'已提交；本机草稿保留到流水线落正文';return true}
 function aeUnsent(){return Object.keys(AE).filter(n=>AESENT[n]!=AE[n]).length}
 function aeBadge(p,sent){let bd=p.querySelector('.aeb');if(!bd)return;let n=p.dataset.n;if(sent==null)sent=AESENT[n]==AE[n];bd.textContent=(sent?'你改的·已提交':'你改的·未提交')+(p.classList.contains('aeorig')?' · 看改后':' · 看原文');bd.title='点击切换原文／改后'}
-window.addEventListener('beforeunload',e=>{if(aeUnsent()){e.preventDefault();e.returnValue='还有未提交的改动';return e.returnValue}});
 function aeEditorHost(){return $('aed').closest('p.ae-editing')}
-function aeCloseEditor(){let d=$('aed'),ah=d.closest('main p'),at=ah?ah.getBoundingClientRect().top:null;d.style.display='none';let host=aeEditorHost();document.querySelectorAll('main p.ae-editing').forEach(x=>{x.classList.remove('ae-editing');x.style.textIndent=''});try{localStorage.removeItem(EK+':aedraft')}catch(e){}let fb=$('fb');if(fb&&d.parentNode!==fb.parentNode)fb.before(d);aeAnchor(ah,at)}
+function aeCloseEditor(){let d=$('aed'),ah=d.closest('main p'),at=ah?ah.getBoundingClientRect().top:null;d.style.display='none';let host=aeEditorHost();document.querySelectorAll('main p.ae-editing').forEach(x=>{x.classList.remove('ae-editing');x.style.textIndent=''});try{reviewStorage.removeItem(EK+':aedraft')}catch(e){}let fb=$('fb');if(fb&&d.parentNode!==fb.parentNode)fb.before(d);aeAnchor(ah,at)}
 function aeAnchor(p,t){if(!p||t==null)return;let k=()=>{let dy=p.getBoundingClientRect().top-t;if(Math.abs(dy)>1)scrollBy(0,dy)};k();requestAnimationFrame(k)}
 function aeCommit(){let v=$('aet').value.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(x=>x).join('\n');if(!v){alert('不能清空整段。要删段请写批注。');return false}let prior=AE[aeN];if(v==D[aeN-1])delete AE[aeN];else AE[aeN]=v;let ap=$('p'+aeN),apt=ap?ap.getBoundingClientRect().top:null;if(!aeSync()){if(prior==null)delete AE[aeN];else AE[aeN]=prior;return false}aeCloseEditor();aeAnchor(ap,apt);showStatus(aeUnsent()?'✓ 已存本机草稿（未提交）· 全部改完后点顶栏提交':'✓ 已保存 · 无未提交改动',2500);return true}
-function aeOpen(n){if(P.readOnly)return;if($('aed').style.display!=='none'&&aeN&&aeN!==n){if(!aeCommit())return}tbHide();clHide();aeN=n;let p=$('p'+n);if(!p)return;let apt0=p.getBoundingClientRect().top,ti=getComputedStyle(p).textIndent;$('aen').textContent=n;$('aeo').textContent='原文：'+D[n-1];$('aet').value=AE[n]!=null?AE[n]:D[n-1];try{let dr=JSON.parse(localStorage.getItem(EK+':aedraft')||'null');if(dr&&dr.n==n&&dr.v)$('aet').value=dr.v}catch(e){}document.querySelectorAll('main p.ae-editing').forEach(x=>x.classList.remove('ae-editing'));p.classList.add('ae-editing');p.appendChild($('aed'));$('aed').style.display='block';$('aet').style.setProperty('text-indent',ti,'important');aeFit();aeAnchor(p,apt0);$('aet').focus({preventScroll:true})}
+function aeOpen(n){if(P.readOnly)return;if($('aed').style.display!=='none'&&aeN&&aeN!==n){if(!aeCommit())return}tbHide();clHide();aeN=n;let p=$('p'+n);if(!p)return;let apt0=p.getBoundingClientRect().top,ti=getComputedStyle(p).textIndent;$('aen').textContent=n;$('aeo').textContent='原文：'+D[n-1];$('aet').value=AE[n]!=null?AE[n]:D[n-1];try{let dr=JSON.parse(reviewStorage.getItem(EK+':aedraft')||'null');if(dr&&dr.n==n&&dr.v)$('aet').value=dr.v}catch(e){}document.querySelectorAll('main p.ae-editing').forEach(x=>x.classList.remove('ae-editing'));p.classList.add('ae-editing');p.appendChild($('aed'));$('aed').style.display='block';$('aet').style.setProperty('text-indent',ti,'important');aeFit();aeAnchor(p,apt0);$('aet').focus({preventScroll:true})}
 function aeFit(){let t=$('aet');t.rows=1;t.style.height='auto';t.style.height=t.scrollHeight+'px'}
 document.querySelectorAll('main p[data-n]').forEach(p=>{let b=document.createElement('button');b.className='eb';b.textContent='编辑';b.title='作者手动微调这一段（原地）';b.onclick=e=>{e.stopPropagation();e.preventDefault();aeOpen(+p.dataset.n)};p.prepend(b)});
 $('aec').onclick=()=>aeCloseEditor();
 /* 20:2x 段评气泡：段末内联条数；点开原地列表；已提交只读 */
-let CSENT={};try{CSENT=JSON.parse(localStorage.getItem(K+':nsent')||'{}')||{}}catch(e){}
+let CSENT={};try{CSENT=JSON.parse(reviewStorage.getItem(K+':nsent')||'{}')||{}}catch(e){}
 const ckey=x=>x.n+'|'+x.t;
-function cbMarkSent(){A.forEach(x=>CSENT[ckey(x)]=1);try{localStorage.setItem(K+':nsent',JSON.stringify(CSENT))}catch(e){}if(clN)clRender()}
+function cbMarkSent(){A.forEach(x=>CSENT[ckey(x)]=1);try{reviewStorage.setItem(K+':nsent',JSON.stringify(CSENT))}catch(e){}if(clN)clRender()}
 let clN=0,clEl=document.createElement('div');clEl.id='cl';
 ['mousedown','mouseup','click','touchstart','touchend'].forEach(t=>clEl.addEventListener(t,e=>e.stopPropagation()));
 function cbRender(){document.querySelectorAll('main .cbub').forEach(x=>x.remove());let c={};A.forEach(x=>c[x.n]=(c[x.n]||0)+1);
@@ -340,29 +585,28 @@ $('aet').addEventListener('keydown',e=>{if(e.key=='Escape'){e.preventDefault();a
 document.addEventListener('keydown',e=>{if(e.key=='Escape'&&tbN)tbHide()});
 document.addEventListener('click',e=>{if(tbN&&!(e.target.closest&&e.target.closest('main p')))tbHide()});
 /* 阅读态：段号／标记／侧栏默认隐藏；字号／底色本机记住；状态栏收到文末 */
-(function(){let B=document.body,R=document.documentElement;if(localStorage.getItem('rv-mode')!=='edit')B.classList.add('rd');let sm=()=>{$('rdm').textContent=B.classList.contains('rd')?'编辑模式':'阅读模式'};sm();
-$('rdm').onclick=()=>{B.classList.toggle('rd');localStorage.setItem('rv-mode',B.classList.contains('rd')?'read':'edit');sm()};
-let fs=()=>parseFloat(getComputedStyle(R).getPropertyValue('--fs'))||18.5,sf=v=>{v=Math.max(15,Math.min(24,v));R.style.setProperty('--fs',v+'px');localStorage.setItem('rv-fs',v)};
+(function(){let B=document.body,R=document.documentElement;if(reviewStorage.getItem('rv-mode')!=='edit')B.classList.add('rd');let sm=()=>{$('rdm').textContent=B.classList.contains('rd')?'编辑模式':'阅读模式'};sm();
+$('rdm').onclick=()=>{B.classList.toggle('rd');reviewStorage.setItem('rv-mode',B.classList.contains('rd')?'read':'edit');sm()};
+let fs=()=>parseFloat(getComputedStyle(R).getPropertyValue('--fs'))||18.5,sf=v=>{v=Math.max(15,Math.min(24,v));R.style.setProperty('--fs',v+'px');reviewStorage.setItem('rv-fs',v)};
 $('fsm').onclick=()=>sf(fs()-1);$('fsp').onclick=()=>sf(fs()+1);
-$('bgc').onclick=()=>{let cur=R.dataset.theme=='dark'?'dark':(R.dataset.paper||'cream'),nx={cream:'green',green:'dark',dark:'cream'}[cur];if(nx=='dark'){R.dataset.theme='dark';localStorage.setItem('rv-theme','dark')}else{R.dataset.theme='light';localStorage.setItem('rv-theme','light');R.dataset.paper=nx;localStorage.setItem('rv-paper',nx)}};
+$('bgc').onclick=()=>{let cur=R.dataset.theme=='dark'?'dark':(R.dataset.paper||'cream'),nx={cream:'green',green:'dark',dark:'cream'}[cur];if(nx=='dark'){R.dataset.theme='dark';reviewStorage.setItem('rv-theme','dark')}else{R.dataset.theme='light';reviewStorage.setItem('rv-theme','light');R.dataset.paper=nx;reviewStorage.setItem('rv-paper',nx)}};
 ['chgbar','df','draft-recovery','decbar','plbar'].forEach(i=>{let x=$(i);if(x)$('tail').appendChild(x)})})();
 /* 16:4x 原地编辑框内点击/选区不冒泡到段落评论；失焦/打断自动存本机草稿 */
 ['mousedown','mouseup','click','dblclick','touchstart','touchend','pointerdown','pointerup','selectstart'].forEach(t=>$('aed').addEventListener(t,e=>{e.stopPropagation();if(t=='mousedown'||t=='pointerdown'||t=='touchstart')window._aeDown=Date.now()}));
-function aeAutoSave(){if($('aed').style.display==='none'||!aeN)return true;let v=$('aet').value.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(x=>x).join('\n');if(!v){try{localStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}return false}return aeCommit()}
-$('aet').addEventListener('input',()=>{try{localStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}});
+function aeAutoSave(){if($('aed').style.display==='none'||!aeN)return true;let v=$('aet').value.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(x=>x).join('\n');if(!v){try{reviewStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}return false}return aeCommit()}
+$('aet').addEventListener('input',()=>{try{reviewStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}});
 $('aet').addEventListener('blur',e=>{let rt=e.relatedTarget;if(rt&&rt.closest&&rt.closest('#aed'))return;let bn=aeN;setTimeout(()=>{if(aeN!==bn)return;if(Date.now()-(window._aeDown||0)<400)return;let a=document.activeElement;if(a&&a.closest&&a.closest('#aed'))return;aeAutoSave()},150)});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&$('aed').style.display!=='none')try{localStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&$('aed').style.display!=='none')try{reviewStorage.setItem(EK+':aedraft',JSON.stringify({n:aeN,v:$('aet').value}))}catch(e){}});
 $('aer').onclick=()=>{let prior=AE[aeN];delete AE[aeN];if(!aeSync()){AE[aeN]=prior;return}aeCloseEditor()};
 $('aeok').onclick=()=>{aeCommit()};
-$('aes').onclick=()=>submit('微调锁定');
 /* 20:24 D-20261013-2024-1：保存只存本机草稿，不再一保存即提交；正文显示改后。 */
-/* 旧指纹草稿迁移、已生效标记；只有页眉提交动作才加密发出改动。 */
-let AESENT={};try{AESENT=(JSON.parse(localStorage.getItem(EK+':sent')||'{}')||{}).e||{}}catch(e){}
+/* 旧版本草稿迁移、已生效标记；只有页眉提交动作才加密发出改动。 */
+let AESENT={};try{AESENT=(JSON.parse(reviewStorage.getItem(EK+':sent')||'{}')||{}).e||{}}catch(e){}
 let MIG=[],CF=[];
 function sim(a,b){if(!a||!b)return 0;let g=s=>{let m={};for(let i=0;i<s.length-1;i++){let k=s.substr(i,2);m[k]=(m[k]||0)+1}return m},x=g(a),y=g(b),c=0,t=0;for(let k in x){t+=x[k];if(y[k])c+=Math.min(x[k],y[k])}for(let k in y)t+=y[k];return t?2*c/t:0}
 /** 连续段：多行 mine 已落成 D 连续段（或分行均在 D 且 old 已不在）则视为已生效，勿再写入 AE（防断行修改重复） */
 function mineInBody(mine,D,old){mine=String(mine||'');let ix=D.indexOf(mine);if(ix>=0)return ix+1;let ps=mine.replace(/\r/g,'').split('\n').map(s=>s.trim()).filter(Boolean);if(ps.length<2)return 0;for(let i=0;i<=D.length-ps.length;i++){let ok=1;for(let j=0;j<ps.length;j++)if(D[i+j]!==ps[j]){ok=0;break}if(ok)return i+1}if(old!=null&&String(old)!==''&&!D.includes(old)&&ps.every(p=>D.includes(p))){let i=D.indexOf(ps[0]);return i>=0?i+1:0}return 0}
-function migrate(){let pre='rv:'+FID+':',H=P.hist||{};for(let i=0;i<localStorage.length;i++){let k=localStorage.key(i);if(!k||!k.startsWith(pre)||!k.endsWith(':edits')||k==EK)continue;let ofp=k.slice(pre.length,-6),o;try{o=JSON.parse(localStorage.getItem(k)||'{}')||{}}catch(e){continue}
+function migrate(){let pre='rv:'+FID+':',H=P.hist||{};for(let i=0;i<reviewStorage.length;i++){let k=reviewStorage.key(i);if(!k||!k.startsWith(pre)||!k.endsWith(':edits')||k==EK)continue;let ofp=k.slice(pre.length,-6),o;try{o=JSON.parse(reviewStorage.getItem(k)||'{}')||{}}catch(e){continue}
 let OP=H[ofp]||[];Object.keys(o).forEach(n=>{let mine=String(o[n]||'').trim();if(!mine)return;let old=OP[n-1]||'';
 let at=mineInBody(mine,D,old);if(at){MIG.push({from:ofp,n:at,mine,st:'已生效'});return}
 let hits=old?D.map((x,i)=>x==old?i:-1).filter(i=>i>=0):[];
@@ -370,20 +614,20 @@ if(hits.length==1){let m=hits[0]+1;if(AE[m]==null||AE[m]==mine){AE[m]=mine;MIG.p
 let bi=-1,bs=0;D.forEach((x,i)=>{let v=Math.max(sim(old,x),sim(mine,x)*.95);if(v>bs){bs=v;bi=i}});
 if(bi<0||bs<.3){CF.push({from:ofp,n:0,mine,theirs:'',old,kind:'新版找不到对应段'});return}
 let m=bi+1;CF.push({from:ofp,n:m,mine,theirs:D[bi],old,kind:'流水线改过这段'});AE[m]=mine;MIG.push({from:ofp,n:m,mine,old,st:'冲突·默认用你的'})});
-try{localStorage.setItem('rv-arch:'+k+':'+Date.now(),JSON.stringify(o));localStorage.removeItem(k);i--}catch(e){}}
-if(MIG.length||CF.length){try{localStorage.setItem(EK,JSON.stringify(AE));localStorage.setItem(EK+':cf',JSON.stringify(CF))}catch(e){}}
-else{try{CF=JSON.parse(localStorage.getItem(EK+':cf')||'[]')||[]}catch(e){CF=[]}}}
+try{reviewStorage.setItem('rv-arch:'+k+':'+Date.now(),JSON.stringify(o));reviewStorage.removeItem(k);i--}catch(e){}}
+if(MIG.length||CF.length){try{reviewStorage.setItem(EK,JSON.stringify(AE));reviewStorage.setItem(EK+':cf',JSON.stringify(CF))}catch(e){}}
+else{try{CF=JSON.parse(reviewStorage.getItem(EK+':cf')||'[]')||[]}catch(e){CF=[]}}}
 function migBar(){let b=$('migbar');if(!b){b=document.createElement('div');b.id='migbar';$('df').before(b)}let pend=Object.keys(AE).filter(n=>AE[n]!=D[n-1]);let lost=CF.filter(c=>!c.n);
 if((!pend.length&&!lost.length)||(!MIG.length&&!CF.length)){b.innerHTML='';b.style.display='none';return}b.style.display='block';
 let sent=pend.filter(n=>AESENT[n]==AE[n]).length;
-b.innerHTML='<b>你的改动 '+pend.length+' 段待落正文</b>'+(sent?'（其中 '+sent+' 段已提交，等流水线落稿；落稿后这里会消失、正文标「你改的·已生效」）':'')+(MIG.length?'<br>已从旧版页面救回 '+MIG.length+' 段未提交改动。':'')+' <button id="migsub" class="big">提交这些改动（加密到 GitHub）</button>';
+b.innerHTML='<b>你的改动 '+pend.length+' 段待落正文</b>'+(sent?'（其中 '+sent+' 段已提交，等流水线落稿；落稿后这里会消失、正文标「你改的·已生效」）':'')+(MIG.length?'<br>已从旧版页面救回 '+MIG.length+' 段未提交改动。':'')+'';
 let cfs=CF;cfs.forEach((c,j)=>{let d=document.createElement('div');d.className='cfx';d.innerHTML='<div class="mt">冲突 ¶'+(c.n||'?')+'：'+c.kind+'</div><div class="cfg"><div><b>你的改动</b><div class="t1"></div></div><div><b>新版</b><div class="t2"></div></div></div>'+(c.n?'<label><input type="radio" name="cf'+j+'" value="m" checked> 用我的（默认）</label> <label><input type="radio" name="cf'+j+'" value="t"> 用新版</label>':'<i>新版里找不到对应段：这段改动已保存在本机不会丢，请复制后用批注告诉流水线放哪</i>');d.querySelector('.t1').textContent=c.mine;d.querySelector('.t2').textContent=c.theirs||'（找不到）';
 d.querySelectorAll('input').forEach(r=>r.onchange=()=>{if(r.value=='t'){delete AE[c.n]}else AE[c.n]=c.mine;aeSync()});if(c.n&&AE[c.n]==null)d.querySelector('input[value=t]').checked=true;b.append(d)});
-$('migsub').onclick=()=>submit('作者改动')}
+}
 function markAuthored(){(P.authored||[]).forEach(a=>{let p=$('p'+a.n);if(!p||p.querySelector('.aut'))return;p.classList.add('authd');let t=document.createElement('span');t.className='aut';t.textContent='你改的·已生效';t.title='你改的这段已落正文并锁定（写手／改单不得改动）'+(a.old?'\n原：'+a.old:'');p.append(t)})}
-function showDraftRecovery(){let pre='rv-arch:rv:'+FID+':',items=[];for(let i=0;i<localStorage.length;i++){let key=localStorage.key(i);if(!key||!key.startsWith(pre)||!key.includes(':edits:'))continue;try{let edits=JSON.parse(localStorage.getItem(key)||'{}');if(Object.keys(edits).length)items.push({key,edits})}catch(e){}}
+function showDraftRecovery(){let pre='rv-arch:rv:'+FID+':',items=[];for(let i=0;i<reviewStorage.length;i++){let key=reviewStorage.key(i);if(!key||!key.startsWith(pre)||!key.includes(':edits:'))continue;try{let edits=JSON.parse(reviewStorage.getItem(key)||'{}');if(Object.keys(edits).length)items.push({key,edits})}catch(e){}}
 let box=$('draft-recovery');if(!items.length)return;box.style.display='block';let details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='旧版草稿存档 '+items.length+' 份（点开找回／复制）';details.append(summary);
-items.forEach(({key,edits})=>{let d=document.createElement('div');d.className='entry';let fp=key.slice(pre.length).split(':edits:')[0];let b=document.createElement('b');b.textContent='旧指纹 '+fp+' · '+Object.keys(edits).length+' 段';d.append(b);Object.keys(edits).sort((a,b)=>+a-+b).forEach(n=>{let row=document.createElement('div');row.textContent='¶'+n+' '+edits[n];d.append(row)});let btn=document.createElement('button');btn.type='button';btn.textContent='下载这份草稿 JSON';btn.onclick=()=>dl('作者草稿-'+FID+'-'+fp+'.json',JSON.stringify({fid:FID,fp,edits},null,2),'application/json');d.append(btn);details.append(d)});box.append(details)}
+items.forEach(({key,edits})=>{let d=document.createElement('div');d.className='entry';let fp=key.slice(pre.length).split(':edits:')[0];let b=document.createElement('b');b.textContent='旧版本 '+fp+' · '+Object.keys(edits).length+' 段';d.append(b);Object.keys(edits).sort((a,b)=>+a-+b).forEach(n=>{let row=document.createElement('div');row.textContent='¶'+n+' '+edits[n];d.append(row)});let btn=document.createElement('button');btn.type='button';btn.textContent='下载这份草稿 JSON';btn.onclick=()=>dl('作者草稿-'+FID+'-'+fp+'.json',JSON.stringify({fid:FID,fp,edits},null,2),'application/json');d.append(btn);details.append(d)});box.append(details)}
 migrate();Object.keys(AE).forEach(n=>{if(AE[n]==D[n-1])delete AE[n]});
 const _aeS=aeSync;aeSync=function(){let ok=_aeS();if(ok)migBar();return ok};
 markAuthored();
@@ -396,23 +640,46 @@ const pend=R.find(r=>!r.answered);let h='<div style="font-size:18px;font-weight:
 R.slice().reverse().forEach(r=>{const live=!r.answered&&!P.readOnly,sentK='rv-debrief-sent:'+FID+':'+r.file,A=(r.answered||{}).answers||{};
 h+='<details data-file="'+E(r.file)+'"'+(live?' data-live="1" open':'')+' style="margin:8px 0"><summary style="cursor:pointer;font-weight:bold">第'+r.round+'轮追问单 · '+(r.answered?'已答 issue#'+E(r.answered.issue)+'（只读）':'待答 · '+r.qs.length+' 问（点开回答）')+'</summary>';
 if(live)h+='<div style="font-size:13px;opacity:.75;margin:6px 0">每题单选；★为推荐（附理由）；D 自填。答复交流程落档后才改稿。</div>';
-r.qs.forEach(q=>{const a=A[q.id]||{};h+='<fieldset data-q="'+E(q.id)+'" style="border:1px solid var(--bd,#34353a);border-radius:8px;margin:10px 0;padding:8px 10px"><legend><b>'+E(q.id)+'</b> '+E(q.title)+'</legend>'+(q.intro?'<div style="font-size:13px;opacity:.75">'+E(q.intro)+'</div>':'')
+if(r.judgment)h+='<p>'+E(r.judgment)+'</p>';r.qs.forEach(q=>{const a=A[q.id]||{};h+='<fieldset data-q="'+E(q.id)+'" style="border:1px solid var(--bd,#34353a);border-radius:8px;margin:10px 0;padding:8px 10px"><legend><b>'+(r.judgment?'':E(q.id))+'</b> '+E(q.title)+'</legend>'+(q.intro?'<div style="font-size:13px;opacity:.75">'+E(q.intro)+'</div>':'')
 +(q.ctx&&q.ctx.length?'<div style="margin:8px 0;padding:8px 10px;border-radius:6px;background:var(--bg,#1b1c1e);line-height:1.7"><div style="font-size:12px;opacity:.6;margin-bottom:4px">原文上下文（AI 稿）</div>'+q.ctx.map(c=>c.hit?'<div style="margin:4px 0;padding:4px 8px;border-left:4px solid #f0b429;background:rgba(240,180,41,.15);font-weight:bold">¶'+c.p+'　'+E(c.t)+'</div>':'<div style="opacity:.6;font-size:14px;margin:3px 0">¶'+c.p+'　'+E(c.t)+'</div>').join('')+'</div>':'')
 +(q.note?'<div style="margin:6px 0;padding:6px 10px;border-left:4px solid var(--ac,#e0705f);background:rgba(224,112,95,.15)"><b style="color:var(--ac,#e0705f)">你的批注：</b>「'+E(q.note)+'」</div>':'')
 +(q.fields?q.fields.map(f=>'<div style="margin:4px 0;line-height:1.6"><b>'+E(f.k)+'：</b>'+E(f.v)+'</div>').join(''):'')
 +(q.r1?'<div style="margin:6px 0;font-size:13px;opacity:.7;border:1px dashed var(--bd,#34353a);border-radius:6px;padding:4px 8px">第1轮答复（旧视角，仅供参考）：'+E(q.r1)+'</div>':'');
 q.opts.forEach(o=>{const chk=a.pick===o.k;h+='<label style="display:block;margin:6px 0;line-height:1.5'+(r.answered&&!chk?';opacity:.5':'')+'"><input type="radio" name="db-'+r.round+'-'+E(q.id)+'" value="'+o.k+'"'+(chk?' checked':'')+(live?'':' disabled')+'> <b>'+o.k+(o.rec?' ★推荐':'')+'</b>　'+E(o.t)+(o.why?'<div style="font-size:13px;opacity:.75;margin-left:22px">理由：'+E(o.why)+'</div>':'')+'</label>';
 if(o.fill)h+=live?'<textarea data-for="'+o.k+'" rows="2" placeholder="'+(o.k=='D'?'写下你的答案':'请补充（姓名／取用特征／适用场合等）')+'" style="display:none;width:100%;font:inherit;background:var(--bg,#1b1c1e);color:inherit;border:1px solid var(--bd,#34353a);border-radius:6px;padding:6px"></textarea>':(chk&&a.text?'<div style="margin-left:22px;border-left:3px solid var(--ac,#e0705f);padding-left:8px">你填：'+E(a.text)+'</div>':'')});h+='</fieldset>'});
-if(live)h+='<button type="button" class="dbsub big" style="background:var(--ac,#e0705f);color:#fff;border:0;padding:8px 18px;font-size:16px">提交第'+r.round+'轮复盘答复</button> <span class="dbst">'+(localStorage.getItem(sentK)?'✓ 已提交 '+E(localStorage.getItem(sentK)):'')+'</span>';h+='</details>'});
+if(live)h+='<button type="button" class="dbsub big" style="background:var(--ac,#e0705f);color:#fff;border:0;padding:8px 18px;font-size:16px">提交第'+r.round+'轮复盘答复</button> <span class="dbst">'+(reviewStorage.getItem(sentK)?'✓ 已提交 '+E(reviewStorage.getItem(sentK)):'')+'</span>';h+='</details>'});
 box.innerHTML=h;const wrap=document.querySelector('.wrap');
 if(pend){wrap.before(box);box.style.cssText+='margin:12px auto 16px;';const live=box.querySelector('details[data-live="1"]')||box.querySelector('details');if(live)live.open=true}
 else{wrap.after(box)}
 box.querySelectorAll('fieldset').forEach(f=>f.querySelectorAll('input[type=radio]').forEach(x=>x.onchange=()=>f.querySelectorAll('textarea').forEach(t=>t.style.display=t.dataset.for==x.value?'block':'none')));
 box.querySelectorAll('.dbsub').forEach(b=>b.onclick=async()=>{const d=b.closest('details'),file=d.dataset.file,st2=d.querySelector('.dbst');let ans={},miss=[];d.querySelectorAll('fieldset').forEach(f=>{let x=f.querySelector('input:checked');if(!x){miss.push(f.dataset.q);return}let t=f.querySelector('textarea[data-for="'+x.value+'"]');let tx=t?t.value.trim():'';if(t&&x.value=='D'&&!tx)miss.push(f.dataset.q+'（D 未填）');ans[f.dataset.q]={pick:x.value,text:tx}});
 if(miss.length){st2.textContent='还没答：'+miss.join('、');return}b.disabled=true;st2.textContent='提交中…';
-try{const dbTitle='复盘+'+Math.random().toString(36).slice(2,8),body=await encText(JSON.stringify({v:1,book:P.book,ch:P.title,action:'复盘答复',file,fp:P.fp,sha:P.sha,time:new Date().toISOString(),answers:ans}));let is=null;try{is=await postIssue(dbTitle,body)}catch(_e){is=null}if(is){const msg='#'+is.number+' '+new Date().toLocaleString();localStorage.setItem('rv-debrief-sent:'+FID+':'+file,msg);st2.textContent='✓ 已提交 '+msg+' · 流程约2分钟内收到';return}const u=REPO+'?title='+encodeURIComponent(dbTitle)+'&body='+encodeURIComponent(body);if(u.length<=7000){window.open(u,'_blank')||(location.href=u);st2.textContent='已打开 GitHub Issue，点 Submit 提交对齐答复'}else{try{await navigator.clipboard.writeText(body)}catch(_e){}window.open(REPO+'?title='+encodeURIComponent(dbTitle),'_blank');st2.textContent='密文已复制，粘贴到 GitHub Issue 后点 Submit'}b.disabled=false}catch(e){st2.textContent='提交失败：'+e.message;b.disabled=false}})}
+
+try{
+  const {session_id,round,question_digest,expected_session_rev}=R.find(r=>r.file===file);
+  const title='复盘+'+crypto.randomUUID();
+  const body=await encText(JSON.stringify({book:P.book,book_id:P.book_id,ch:P.title,action:'复盘答复',
+    file,sha:P.sha,session_id,round,question_digest,expected_session_rev,answers:ans}));
+  const issue=await postIssue(title,body).catch(()=>null);
+  if(issue){st2.textContent='已提交 #'+issue.number;return}
+  const link=REPO+'?title='+encodeURIComponent(title),url=link+'&body='+encodeURIComponent(body);
+  const opened=window.open(url.length<=7000?url:link,'_blank');
+  st2.textContent=opened?'已打开 GitHub Issue，点 Submit 提交对齐答复':'请允许打开 GitHub 后再试';
+  if(url.length>7000&&opened){boxCopy(body);st2.textContent='请把选中的内容复制到 GitHub，再点提交'}
+} catch(e){st2.textContent='提交失败，请重试'}finally{b.disabled=false}}
+)}
 try{debriefBox()}catch(e){console.error(e)}
-load();
+const review=mountReview(P,{legacyKey:K,password:PW,
+  render:list=>{A=list;render()},
+  resume:x=>{open_(x.n,x.q,A.find(n=>n.note_id===x.note_id));$('et').value=x.c},
+  extras:()=>({
+    edits:Object.keys(AE).map(n=>({n:+n,old:D[n-1],new:AE[n],sha:P.sha})),
+    decisions:DECS.map(d=>({id:d.id,label:d.label,choice:choiceOf(d),confirmed:isConfirmed(d)}))
+  }),
+  delivered:p=>{markEditsSent(Object.fromEntries(p.edits.map(e=>[e.n,e.new])));aeSync()}
+});
+$('et').oninput=()=>{if(cur)review.draft({n:cur.n,q:cur.q,c:$('et').value,note_id:cur.ex?.note_id})};
+
 $('st').setAttribute('role','status');$('st').setAttribute('aria-live','polite');
 const headerEl=document.querySelector('header');if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>document.documentElement.style.setProperty('--header-h',headerEl.offsetHeight+'px')).observe(headerEl);
 if(P.readOnly){setSubmitting(false);document.querySelectorAll('main p.aedit').forEach(p=>p.classList.remove('aedit'));document.querySelectorAll('main button,main input,#plbar button,#plbar input').forEach(b=>b.disabled=true);st.textContent='正文只读浏览 · '+(P.status||'')}
