@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>文枢 · 读稿</title><script>// reviewer-submit 2.9.1
+<meta name="robots" content="noindex"><title>文枢 · 读稿</title><script>// reviewer-submit 2.9.2
 // Shared with the encrypted desk. The desk never writes review records.
 function reviewPrefix(p){
   return 'rv-review:'+JSON.stringify([p.book_id,p.edition,p.doc_id])+':';
@@ -473,7 +473,7 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     const b=control(verdict,workshop?'scene-choice-'+i:i?'review-pass':'review-talk',label);
     b.onclick=()=>selectDecision(label);
     make(picker,'button','exit',label).onclick=()=>{
-      picker.close();selectDecision(label);return submit.click();
+      if(selectDecision(label)){picker.close();return submit.click()}
     };
   }
   make(panel,'small','','粘回对话后，由你确认锁定。');
@@ -493,9 +493,11 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
   for(const x of [...(P.paragraphs||[]),...(P.chapters||[]).flatMap(c=>[c,...c.beats])])positions.set(x.id,x.line);
   const located=n=>P.kind?positions.get(n.target)===n.n&&(!n.round||n.round===P.coldread_fp):
     n.n<=P.paras.length&&(!n.target||n.target===(n.n?'p'+n.n:'global'));
-  const validNote=n=>valid(n)&&validID(n.note_id)&&Number.isSafeInteger(n.note_rev)&&n.note_rev>0&&
-    located(n)&&(!n.suggestion||typeof n.suggestion==='string'&&typeof n.extra==='string'&&
+  const revision=r=>Number.isSafeInteger(r)&&r>0;
+  const validRecord=n=>valid(n)&&validID(n.note_id)&&revision(n.note_rev)&&
+    (!n.suggestion||typeof n.suggestion==='string'&&typeof n.extra==='string'&&
       (n.stance===null||['accept','reject','discuss'].includes(n.stance)));
+  const validNote=n=>validRecord(n)&&located(n);
   const validDraft=n=>validID(n?.draft_id)&&located(n)&&(n.edit?
     !!P.paras&&Number.isSafeInteger(n.n)&&n.n>0&&typeof n.c==='string'&&typeof n.q==='string':valid(n));
   const normalize=n=>({...cleanNote(n),note_id:n.note_id||n.id||uid(),note_rev:n.note_rev||1});
@@ -526,56 +528,109 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
       state.notes=legacyNotes(old,legacyKey).filter(n=>valid(n)&&located(n)).map(normalize);
     }
   }catch{corrupt=true}
-  // Storage enumeration has no chronological order. Collect all tombstones
-  // before relocating anything and leave the historical snapshots intact.
-  const prior=new Map(),removed=new Set(state.removed);
+  // Enumerate in a stable order, preserving the author's order within each snapshot.
+  // Historical paragraph numbers need not be in bounds in this edition.
+  const prior=new Map(),removed=new Set(state.removed),sent=new Map(),receipts=new Map();
   const legacyIds=new Set(base?[]:state.notes.map(recordId));
+  const history=[];
   for(let i=0;i<reviewStorage.length;i++){
     const k=reviewStorage.key(i);
     if(!k||k===key||k.endsWith(':edits')||k.endsWith(':edits:sent'))continue;
     const legacy=k.startsWith(legacyKey.slice(0,legacyKey.lastIndexOf(':')+1))&&/:[a-f0-9]{8}$/.test(k);
-    if(!legacy&&!k.startsWith(keyPrefix))continue;
-    try{
-      const old=JSON.parse(reviewStorage.getItem(k));
-      if(Array.isArray(old.removed))for(const id of old.removed)removed.add(id);
-      for(const n of [...(old.notes||legacyNotes(old,k)),...(old.drafts||[])]){
-        if(!valid(n)||k===legacyKey&&(!n.round||n.round===P.coldread_fp))continue;
-        const id=recordId(n);
-        if(!prior.has(id)||(prior.get(id).note_rev||0)<(n.note_rev||0))prior.set(id,n);
-      }
-    }catch{}
+    if(legacy||k.startsWith(keyPrefix))history.push(k);
   }
-  // Only an exact, unique quotation can carry an author's ink to a new edition.
-  // Never infer a decision from a previous round.
-  if(!base)state.notes=state.notes.filter(n=>!removed.has(recordId(n)));
+  function collect(map,id,n){
+    if(!map.has(id))map.set(id,[]);
+    map.get(id).push(n);
+  }
+  function recordSent(id,rev){
+    if(validID(id)&&revision(rev))sent.set(id,Math.max(sent.get(id)||0,rev));
+  }
+  for(const k of history.sort()){
+    let old;
+    try{old=JSON.parse(reviewStorage.getItem(k))}catch{continue}
+    if(!old)continue;
+    if(Array.isArray(old.removed))for(const id of old.removed){
+      if(typeof id==='string'&&/^(note|draft):[a-zA-Z0-9_-]{1,128}$/.test(id))removed.add(id);
+    }
+    if(old.sent&&typeof old.sent==='object'&&!Array.isArray(old.sent)){
+      for(const [id,rev] of Object.entries(old.sent))recordSent(id,rev);
+    }
+    // A frozen receipt can outlive a failed copy. Only sent confirms a revision.
+    if(Array.isArray(old.last?.notes))for(const n of old.last.notes){
+      if(!validRecord(n)||n.draft_id||!P.kind&&n.target&&n.target!==(n.n?'p'+n.n:'global'))continue;
+      collect(receipts,n.note_id,cleanNote(n));
+    }
+    const rows=Array.isArray(old.notes)?old.notes:Array.isArray(old.a||old)?legacyNotes(old,k):[];
+    for(const n of [...rows,...(Array.isArray(old.drafts)?old.drafts:[])]){
+      if(!valid(n)||k===legacyKey&&(!n.round||n.round===P.coldread_fp))continue;
+      if(n.draft_id?!validID(n.draft_id):!validID(n.note_id||n.id)||!revision(n.note_rev??1))continue;
+      collect(prior,recordId(n),cleanNote(n));
+    }
+  }
+  // freeze() fills in target on the wire, even when the editor omitted it.
+  const comparable=n=>content({...n,target:n.target||(n.n?'p'+n.n:'global')});
+  function resolveHistory(candidates){
+    const first=candidates[0],draft=!!first.draft_id;
+    const evidence=draft?[]:receipts.get(first.note_id)||[];
+    const variants=new Map(),revisions=new Map();
+    let fork=false;
+    for(const n of [...candidates,...evidence]){
+      const rev=draft?0:n.note_rev||1,signature=comparable(n);
+      if(revisions.has(rev)&&revisions.get(rev)!==signature)fork=true;
+      revisions.set(rev,signature);
+      variants.set(signature,n);
+    }
+    // Check *all* revisions before picking the highest. A later empty bump
+    // must not hide an earlier fork. Keep each distinct text for recovery.
+    if(fork)return {conflicts:variants.values()};
+    if(draft)return {n:first};
+    const n=candidates.reduce((a,b)=>(a.note_rev||1)>=(b.note_rev||1)?a:b);
+    const highest=sent.get(n.note_id)||0;
+    const archived=(n.note_rev||1)<=highest||
+      evidence.some(x=>x.note_rev===highest&&comparable(x)===comparable(n));
+    return {n,archived};
+  }
+  const initial={...state,notes:state.notes.filter(n=>base||!removed.has(recordId(n))),drafts:[...state.drafts]};
+  const present=new Set([...initial.notes,...initial.drafts].map(recordId));
   const previous=make(bar,'section','previous');bar.before(previous);
   let fold,summary,orphanCount=0;
-  for(const [id,n] of prior){
-    if(removed.has(id)||state.notes.some(x=>recordId(x)===id)||state.drafts.some(x=>recordId(x)===id))continue;
-    const author=!n.suggestion&&!n.conflict&&!n.correction&&!n.edit;
-    const hit=author&&n.q.trim()&&relocate(n);
-    if(!base&&!corrupt&&hit&&(!n.draft_id||validID(n.draft_id))&&(!n.note_id||validID(n.note_id))){
-      const updated={...n,...hit,round:P.coldread_fp,readingLine:hit.readingLine};
-      if(n.draft_id)state.drafts.push(cleanNote(updated));
-      else state.notes.push(normalize({...updated,note_rev:(n.note_rev||1)+1}));
-      continue;
-    }
+  function orphan(n,label){
     if(!fold){
       fold=make(previous,'details','previous-fold');
       summary=make(fold,'summary','quiet');
     }
     const row=make(fold,'div','orphan');
     orphanCount++;
-    make(row,'small','quiet',!author?'上轮意见，仅供参考':hit?'旧版批注':'原句已改动或无法唯一定位，原批注保留');
+    make(row,'small','quiet',label);
     const text=make(row,'p','quiet',n.q+' ｜ '+noteDisplayText(n));
     marginDot(row,text,true);
+  }
+  for(const [id,candidates] of prior){
+    if(removed.has(id)||present.has(id))continue;
+    const {n,archived,conflicts}=resolveHistory(candidates);
+    if(conflicts){
+      for(const x of conflicts)orphan(x,x.draft_id?'草稿有多个版本，请核对':'批注有多个版本，请核对');
+      continue;
+    }
+    if(archived){orphan(n,'上轮已交回，仅供参考');continue}
+    const author=!n.suggestion&&!n.conflict&&!n.correction&&!n.edit;
+    const hit=author&&n.q.trim()&&relocate(n);
+    if(!base&&!corrupt&&hit&&(!n.note_id||validID(n.note_id))&&(n.draft_id||revision((n.note_rev||1)+1))){
+      const updated={...n,...hit,round:P.coldread_fp,readingLine:hit.readingLine};
+      if(n.draft_id)initial.drafts.push(cleanNote(updated));
+      else initial.notes.push(normalize({...updated,note_rev:(n.note_rev||1)+1}));
+      continue;
+    }
+    orphan(n,!author?'上轮意见，仅供参考':hit?'旧版批注':'原句已改动或无法唯一定位，原批注保留');
   }
   if(summary)summary.textContent='已改动/旧版批注（'+orphanCount+' 条，点此展开）▾';
   let signatures=new Map(), active=null;
   const choices={accept:'同意这样改',reject:'保持原样',discuss:'想细聊'};
   const outgoing=()=>state.notes.filter(n=>!n.conflict);
-  const pending=()=>outgoing().filter(n=>state.sent[n.note_id]!==n.note_rev).length;
-  const exposed=n=>n.exposed||state.sent[n.note_id]||state.last?.notes.some(x=>x.note_id===n.note_id);
+  const returned=n=>state.sent[n.note_id]>=n.note_rev;
+  const pending=()=>outgoing().filter(n=>!returned(n)).length;
+  const exposed=n=>n.exposed||Object.hasOwn(state.sent,n.note_id)||state.last?.notes.some(x=>x.note_id===n.note_id);
   const byKey=new Map(suggestions.filter(d=>d.key).map(d=>[d.key,d]));
   const answer=d=>d.key&&state.notes.find(n=>!n.conflict&&n.suggestion===d.key);
   const count=()=>[...byKey.values()].filter(d=>answer(d)?.stance).length+'/'+byKey.size;
@@ -583,8 +638,8 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     bar.hidden=recover.hidden=submit.disabled=el('review-import').disabled=true;
     top.hidden=verdict.hidden=true;status.textContent='只读';
     if(workshop)verdict.remove();
-    render(state.notes);
-    return {save,draft,respond,answer,count};
+    state=initial;render(state.notes);
+    return {save,draft,respond,answer,count,clearLocal,exposed,returned};
   }
   // Mobile keyboards can shrink just the visual viewport, leaving the layout unchanged.
   window.visualViewport?.addEventListener('resize',()=>{
@@ -593,25 +648,17 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     const excess=el('es').getBoundingClientRect().bottom-view.offsetTop-view.height;
     if(excess>0)window.scrollBy(0,Math.ceil(excess)+8);
   });
-  function forget(n){
-    const id=recordId(n);
-    if((prior.has(id)||legacyIds.has(id))&&!removed.has(id)){
-      (state.removed??=[]).push(id);
-      removed.add(id);
+  function forget(next,id,force=false){
+    if((force||prior.has(id)||legacyIds.has(id))&&!next.removed?.includes(id)){
+      next.removed=[...(next.removed||[]),id];
     }
   }
-  function persist(changed=true){
-    const saved=changed?clock():state.saved;
-    let ok=false;
-    try{
-      // Do not write over corrupt data or changes made by another tab.
-      if(!corrupt&&base===localStorage.getItem(key)){
-        const next=JSON.stringify({...state,saved});
-        if(next===base||reviewStorage.setItem(key,next)){
-          state.saved=saved;base=next;ok=true;
-        }
-      }
-    }catch{}
+  function dropDraft(next,id){
+    if(!id)return;
+    next.drafts=next.drafts.filter(x=>x.draft_id!==id);
+    forget(next,'draft:'+id);
+  }
+  function report(ok){
     const k=pending();
     for(const button of verdict.children)button.setAttribute('aria-pressed',String(button.textContent===selectedDecision()));
     status.classList.toggle('risk',!ok);
@@ -623,18 +670,62 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     window.onbeforeunload=!ok||k||state.drafts.length?e=>{e.preventDefault();e.returnValue='还有批注没交回'}:null;
     return ok;
   }
-  window.addEventListener('storage',e=>{if(e.key===key||e.key===null)persist(false)});
-  function save(list,changed=true){
-    if(P.readOnly||list.some(n=>!hasComment(n)))return;
-    const keep=new Set(list.map(n=>n.note_id));
+  // Failed editor input remains available for backup, outside the committed snapshot.
+  let unsaved=null,rescue=null;
+  let editBase=reviewStorage.getItem(keyPrefix+':edits');
+  function stageEdit(edit){
+    if(edit.before!==localStorage.getItem(edit.key))return false;
+    if(edit.before!==null){
+      const record=JSON.parse(edit.before);
+      if(!record?.fp||!record.edits||typeof record.edits!=='object'||Array.isArray(record.edits))return false;
+      if(record.fp!==P.fp&&edit.before!==editBase)return false;
+    }
+    return reviewStorage.setItem(edit.key,edit.after);
+  }
+  function persist(candidate,{changed=true,redraw=true,activeId=active,finish=false,editor=false,onCommit,edit}={}){
+    const next={...candidate,saved:changed?clock():candidate.saved};
+    const notesChanged=next.notes!==state.notes;
+    const signaturesNext=notesChanged?new Map(next.notes.map(n=>[n.note_id,content(n)])):signatures;
+    let raw;
+    try{
+      raw=JSON.stringify(next);
+      if(corrupt||base!==localStorage.getItem(key))return report(false);
+      // The pack shares the paragraph map. Stage it without notifying its
+      // watchers, and restore it if the associated draft removal fails.
+      if(edit&&!stageEdit(edit))return report(false);
+      if(raw!==base&&!reviewStorage.setItem(key,raw)){
+        if(edit&&reviewStorage.getItem(edit.key)===edit.after){
+          if(edit.before===null)reviewStorage.removeItem(edit.key);
+          else reviewStorage.setItem(edit.key,edit.before);
+        }
+        if(editor)rescue=next.notes;
+        return report(false);
+      }
+    }catch{return report(false)}
+    if(edit)editBase=edit.after;
+    rescue=null;state=next;base=raw;signatures=signaturesNext;active=activeId;
+    if(finish)unsaved=null;
+    report(!unsaved);
+    onCommit?.(state.notes);
+    if(redraw&&notesChanged)render(state.notes);
+    return true;
+  }
+  window.addEventListener('storage',e=>{
+    if(e.key===key||e.key===null)report(!corrupt&&!unsaved&&reviewStorage.getItem(key)===base);
+  });
+  function save(list,changed=true,{finish=false,suspend=false,drafts=state.drafts,onCommit}={}){
+    if(P.readOnly||list.some(n=>!hasComment(n)))return false;
+    const next={...state,drafts},rows=list.slice();
+    if(finish)dropDraft(next,active);
+    const keep=new Set(rows.map(n=>n.note_id));
     for(const n of state.notes){
       if(keep.has(n.note_id))continue;
       if(exposed(n)&&!n.conflict){
-        list.push({...n,tags:[],stance:null,extra:'',correction:true,c:'更正：撤回此前批注，请以本次为准。'});
-      }else forget(n);
+        rows.push({...n,tags:[],stance:null,extra:'',correction:true,c:'更正：撤回此前批注，请以本次为准。'});
+      }else forget(next,recordId(n));
     }
     const seen=new Set();
-    state.notes=list.map(n=>{
+    next.notes=rows.map(n=>{
       const x=normalize(n), old=signatures.get(x.note_id);
       if(old&&old!==content(x))x.note_rev++;
       if(x.suggestion){
@@ -644,8 +735,16 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
       }
       return x;
     });
-    signatures=new Map(state.notes.map(n=>[n.note_id,content(n)]));
-    persist(changed);render(state.notes);
+    const editor=changed&&(finish||P.kind)&&list.length>=state.notes.length;
+    return persist(next,{changed,finish,editor,onCommit,activeId:finish||suspend?null:active});
+  }
+  function clearLocal(noteId){
+    if(P.readOnly||!validID(noteId)||state.notes.some(n=>n.note_id===noteId&&n.verdict))return false;
+    const next={...state,notes:state.notes.filter(n=>n.note_id!==noteId)};
+    forget(next,'note:'+noteId,true);
+    for(const d of state.drafts)if(!d.edit&&d.note_id===noteId)dropDraft(next,d.draft_id);
+    const finish=unsaved?.note_id===noteId||!!active&&!next.drafts.some(d=>d.draft_id===active);
+    return persist(next,{finish,activeId:finish?null:active});
   }
   function respond(d,stance,extra=answer(d)?.extra||''){
     if(P.readOnly||!byKey.has(d.key)||stance&&!Object.hasOwn(choices,stance))return;
@@ -665,37 +764,39 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     save(next);
   }
   function draft(n){
-    if(P.readOnly)return;
-    if(!active)active=uid();
-    const old=state.drafts.find(x=>x.draft_id===active);
-    state.drafts=state.drafts.filter(x=>x.draft_id!==active);
-    if(n&&hasComment(n))state.drafts.push(cleanNote({...n,draft_id:active}));
-    else{
-      if(old)forget(old);
-      active=null;
-    }
-    return persist();
+    if(P.readOnly)return false;
+    const next={...state},id=active||unsaved?.draft_id||uid();
+    const entry=n&&hasComment(n)?cleanNote({...n,draft_id:id}):null;
+    if(entry)next.drafts=[...state.drafts.filter(x=>x.draft_id!==id),entry];
+    else dropDraft(next,active);
+    if(persist(next,{activeId:entry?id:null,finish:true}))return true;
+    if(entry)unsaved=entry;
+    return false;
+  }
+  function suspend(){
+    if(unsaved&&!draft(unsaved))return false;
+    return persist(state,{changed:false,activeId:null});
   }
   // A paragraph edit and a note on that same paragraph may both be dirty.
   // Never reuse the note's active draft ID for the edit or relocate edits across versions.
-  function editDraft(n,value,id){
+  function editDraft(n,value,id,edit){
     const old=state.drafts.find(x=>x.edit&&x.n===n&&(!id||x.draft_id===id));
     if(value===undefined)return old;
-    if(old)state.drafts=state.drafts.filter(x=>x!==old);
+    const drafts=state.drafts.filter(x=>x!==old);
     const next=value===null?null:{n,q:P.paras[n-1],c:value,edit:true,draft_id:old?.draft_id||uid()};
-    if(next)state.drafts.push(next);
-    persist();
-    return next;
+    if(next)drafts.push(next);
+    return persist({...state,drafts},{edit})?next:false;
   }
   recover.onclick=()=>{
     const d=state.drafts[0];
     if(resume(d)===false)return;
-    active=d.edit?null:d.draft_id;persist();
+    active=d.edit?null:d.draft_id;report(true);
   };
   el('review-backups').onclick=()=>show(backup);
   el('review-export').onclick=()=>{
+    const drafts=unsaved?[unsaved,...state.drafts.filter(d=>d.draft_id!==unsaved.draft_id)]:state.drafts;
     const data={schema:'wenshu-review-backup/v1',key,
-      notes:state.notes.map(n=>exposed(n)?{...n,exposed:true}:n),drafts:state.drafts};
+      notes:state.notes.map(n=>exposed(n)?{...n,exposed:true}:n),drafts};
     downloadText('审阅备份-'+P.doc_id+'.json',JSON.stringify(data),'application/json');
   };
   el('review-import').onclick=()=>el('review-file').click();
@@ -721,8 +822,8 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
         return merged;
       }
       const next=merge(state.notes,data.notes,'note_id');
-      state.drafts=merge(state.drafts,data.drafts.map(cleanNote),'draft_id');
-      save(next);
+      const drafts=merge(state.drafts,data.drafts.map(cleanNote),'draft_id');
+      if(!save(next,true,{drafts}))throw Error();
       result.textContent='恢复 '+added+' 条，已有 '+skipped+' 条已跳过，冲突 '+conflicts+' 条已分别保留。';
     }catch{result.textContent='请核对备份文件、作品和稿件版本。本机批注已保留。'}
     input.value='';
@@ -733,13 +834,23 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
   }
   function selectDecision(label){
     if(P.readOnly)return;
-    if(!workshop){state.decision=label;persist();return}
+    if(!workshop)return persist({...state,decision:label});
     const prior=state.notes.find(n=>n.verdict);
-    save([...state.notes.filter(n=>!n.verdict),{...prior,n:0,q:'',c:'结论：'+label,verdict:true}]);
+    return save([...state.notes.filter(n=>!n.verdict),{...prior,n:0,q:'',c:'结论：'+label,verdict:true}]);
   }
   function prepare(){
     feedback.hidden=true;
-    if(beforeSubmit()===false)return false;
+    const ready=beforeSubmit()!==false;
+    // A quota failure may leave the editor as the only copy. Offer manual
+    // recovery on explicit submission without marking anything exposed/sent.
+    if(rescue&&base===reviewStorage.getItem(key)){
+      const packet={...packetFor(rescue.filter(n=>!n.conflict)),submission_id:uid(),time:new Date().toISOString()};
+      manual.oncopy=null;
+      if(!panel.open)show(panel);
+      select(plainReceipt(packet,P),'本机未能保存，以下回执含未保存的输入，请先复制保留。');
+      return false;
+    }
+    if(!ready)return false;
     if(state.drafts.length&&!confirm('还有 '+state.drafts.length+' 条未完成的草稿。保留草稿，只复制已保存的内容？'))return false;
     if(!selectedDecision()&&!outgoing().length&&!extras().edits?.length){
       picker.showModal();return false;
@@ -760,24 +871,26 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     show(panel);
   };
   copy.textContent='复制回执';
-  function freeze(){
+  function packetFor(list){
     const {book,ch,book_id,doc_id,edition,sha:source_sha256,fp,coldread_fp,chapter_no}=P;
     const choice=selectedDecision();
     const decision=choice&&choice===(workshop?P.verdicts[0]:'通过本版')?'通过本版':'先聊透再改';
-    const notes=outgoing().map(({suggestion,extra,exposed,conflict,correction,readingLine,...n})=>({...n,doc_id,target:n.target||(n.n?'p'+n.n:'global'),
+    const notes=list.map(({suggestion,extra,exposed,conflict,correction,readingLine,...n})=>({...n,doc_id,target:n.target||(n.n?'p'+n.n:'global'),
       scope:!n.n?'whole_document':!P.kind?'paragraph':n.target.includes('.')?'beat':n.target.startsWith('ch')?'chapter':'section'}));
-    const payload={schema:'wenshu-review-packet/v1',book,book_id,ch,decision,undecided:!choice,action:decision,note_count:notes.length,
+    return {schema:'wenshu-review-packet/v1',book,book_id,ch,decision,undecided:!choice,action:decision,note_count:notes.length,
       documents:[{doc_id,edition,chapter_no,source_sha256,fp,coldread_fp,ch}],notes,...extras()};
+  }
+  function freeze(){
+    const payload=packetFor(outgoing());
     // Both exits and a retry after reload share the same submission identity.
     const previous=state.last;
     if(previous){
       const {time,local_time,submission_id,...prior}=previous;
-      if(JSON.stringify(prior)===JSON.stringify(payload))return previous;
+      if(JSON.stringify(prior)===JSON.stringify(payload))return persist(state,{changed:false,redraw:false})&&previous;
     }
-    for(const n of outgoing())n.exposed=true;
-    state.last={submission_id:uid(),time:new Date().toISOString(),local_time:clock(),...payload};
-    persist(false);
-    return state.last;
+    const last={submission_id:uid(),time:new Date().toISOString(),local_time:clock(),...payload};
+    const exposedNotes=state.notes.map(n=>n.conflict?n:{...n,exposed:true});
+    return persist({...state,last,notes:exposedNotes},{changed:false,redraw:false})&&last;
   }
   async function githubBytes(bytes){
     if(typeof CompressionStream!=='function')return bytes;
@@ -806,7 +919,9 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
     top.disabled=submit.disabled=copy.disabled=github.disabled=true;
     manual.hidden=true;manual.oncopy=null;manual.value='';
     try{
-      const p=freeze(),text=toGitHub?null:plainReceipt(p,P);
+      const p=freeze();
+      if(!p){tip.textContent=status.textContent;return}
+      const text=toGitHub?null:plainReceipt(p,P);
       // The v1 bridge validates and compares c across transports. Keep state.last editable.
       const bytes=encode(toGitHub?JSON.stringify({...p,notes:p.notes.map(n=>
         n.tags?{...n,c:noteDisplayText(n)}:n)}):text);
@@ -845,8 +960,9 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
         feedback.hidden=false;
         const token=feedback.token={};
         setTimeout(()=>{if(feedback.token===token)feedback.hidden=true},p.undecided?6500:3000);
-        for(const n of p.notes)state.sent[n.note_id]=Math.max(state.sent[n.note_id]||0,n.note_rev);
-        state.returned=p.local_time;persist(false);delivered(p);
+        const sent=Object.assign(Object.create(null),state.sent);
+        for(const n of p.notes)sent[n.note_id]=Math.max(sent[n.note_id]||0,n.note_rev);
+        if(persist({...state,sent,returned:p.local_time},{changed:false,redraw:false}))delivered(p);
       }
       if(await copyTextSync(text,button,panel,button===copy)){copied();copiedDirectly=true}
       else{
@@ -865,8 +981,8 @@ function mountReview(P, {legacyKey, password, render, resume, extras=()=>({}), d
   }
   top.onclick=submit.onclick=copy.onclick=e=>{if(prepare())return send(false,e.target)};
   github.onclick=()=>{if(prepare())return send(true)};
-  save(state.notes,false);
-  return {save,draft,editDraft,respond,answer,count,suspend(){if(!persist(false))return false;active=null;persist(false);return true},encrypt};
+  if(!save(initial.notes,false,{drafts:initial.drafts}))render(state.notes);
+  return {save,draft,editDraft,respond,answer,count,suspend,encrypt,clearLocal,exposed,returned};
 }
 
 // One controller survives outline view changes. Each view supplies only its
@@ -1355,8 +1471,10 @@ header a,header button,#review-indicator{flex:none;white-space:nowrap}
 .advice-direction{margin:0 0 6px}
 .advice-detail{font-size:.92em}
 .advice-slip summary{padding:4px 0;line-height:36px;color:var(--ink);text-decoration:none}
-.advice-actions{border-top:1px solid var(--bd);margin-top:8px;padding-top:2px}
-.advice-actions button{white-space:nowrap;color:var(--ink)}
+.advice-actions{flex-wrap:wrap;border-top:1px solid var(--bd);margin-top:8px;padding-top:2px}
+.advice-actions button{white-space:nowrap;color:var(--ink);font-size:13px;padding-inline:3px;min-width:44px;min-height:44px}
+.advice-direction,.advice-detail{overflow-wrap:anywhere}
+.advice-open-note{color:var(--ink);text-decoration:underline}
 .advice-actions .advice-adopt,.advice-actions .advice-next{color:var(--fg)}
 .advice-actions .advice-adopt{font-weight:600}
 .advice-reminder{color:var(--ink);font-size:13px}
@@ -1393,7 +1511,7 @@ header a,header button,#review-indicator{flex:none;white-space:nowrap}
 <small id="eq"></small>
 <div id="ed-tags" class="ed-tags" role="group" aria-label="快捷标签" hidden></div>
 <textarea id="et" rows="3" aria-label="批注"></textarea>
-<button id="delete">删除</button><button id="restore">撤回我的改字</button>
+<button id="delete" hidden>删除</button><button id="clear-local" hidden>本机清除</button><button id="restore">撤回我的改字</button>
 <button id="ec">取消</button><button id="es">保存批注</button></div>
 <script>
 'use strict';
@@ -1407,14 +1525,29 @@ function action(parent,text,fn,cls=''){
 }
 function closeEditor(){
   if(!current)return true;
-  if(!P.readOnly){
-    if((current.comment.trim()||current.tags.length||current.pending)&&!review.suspend())return false;
-    if(current.n)$('p'+current.n).textContent=state.get(current.n);
-  }
+  if(!P.readOnly&&(current.editFailed||!review.suspend()))return false;
+  return finishEditor();
+}
+function finishEditor(){
+  if(!current)return true;
+  if(!P.readOnly&&current.n)$('p'+current.n).textContent=state.get(current.n);
   current.stopWatching?.();
   current=null;hideNoteEditor();document.body.append($('ed'));
+  toggleWholeActions(false);
   advice?.refresh();
   return true;
+}
+function toggleWholeActions(writing){
+  for(const b of document.querySelectorAll('.an-d,.an-clear-local'))b.hidden=writing;
+}
+function clearNote(note){
+  const warning=review.returned(note)?'只清本机，不通知 AI。确定？':'最新改动尚未交回，清除后 AI 不会知道。仍要清除？';
+  if(!confirm(warning)||!review.clearLocal(note.note_id))return;
+  if(current?.noteId===note.note_id)current.finishNote();
+}
+function removeNote(note){
+  const finish=current?.noteId===note.note_id;
+  if(review.save(notes.filter(x=>x.note_id!==note.note_id),true,{finish})&&finish)current.finishNote();
 }
 function watchKeyboard(input){
   const view=window.visualViewport;
@@ -1450,49 +1583,66 @@ function edit(n,q,note,draft,writing=false){
   const pending=n&&!P.readOnly?review.editDraft(n,undefined,draft?.edit?draft.draft_id:null):null;
   const comment=draft?.edit?'':noteEditorText(draft||note);
   const tags=normalizeTags(draft?draft.tags:note?.tags);
-  const session=current={n,comment,tags,pending,text:pending?.c??initial,base:initial,writing:false};
+  const session=current={n,noteId:note?.note_id,comment,tags,pending,text:pending?.c??initial,base:initial,writing:false};
   function draftComment(){
     $('eq').textContent=q;
-    review.draft({n,q,...noteFields(session.tags,session.comment,true),note_id:note?.note_id});
-  }
-  function clearDraft(){
-    review.draft(null);session.comment='';session.tags=[];
+    session.commentFailed=!review.draft({n,q,...noteFields(session.tags,session.comment,true),note_id:note?.note_id});
+    if(session.commentFailed)$('eq').textContent='本机未能保存，请先复制保留。';
   }
   const showTags=quickTags(session,!P.readOnly&&n>0,draftComment);
   function showEdit(){
     $('restore').hidden=!session.writing||session.text===P.paras[n-1];
     if(session.writing)target.textContent=session.text;
   }
-  function saveEdit(forCopy=false){
-    if(!session.pending)return true;
+  function saveEdit(){
+    if(!session.pending&&!session.editFailed)return true;
     if(!session.text.trim()){$('eq').textContent='改字后请保留段落正文。';return false}
+    const before=reviewStorage.getItem(state.key);
     state.refresh();
     if(state.get(n)!==session.base&&state.get(n)!==session.text){
       $('eq').textContent='另一页已改过本段，请先复制草稿再核对。';
       return false;
     }
-    state.set(n,session.text);
-    if(!state.flush()){
+    if(session.editFailed&&!captureEdit())return false;
+    if(!session.pending)return true;
+    const updated={...state.edits};
+    if(session.text===P.paras[n-1])delete updated[n];else updated[n]=session.text;
+    const edit={key:state.key,before,after:JSON.stringify({fp:P.fp,edits:updated})};
+    if(review.editDraft(n,null,session.pending.draft_id,edit)===false){
       $('eq').textContent='本机未能保存，请先复制保留。';
-      if(!forCopy||!confirm('本机未能保存改字。仍将本次改字和批注复制到回执？'))return false;
+      return false;
     }
-    session.pending=review.editDraft(n,null,session.pending.draft_id);
+    session.pending=null;
     session.base=session.text;
+    state.refresh();
     advice?.refresh();
+    return true;
+  }
+  function captureEdit(){
+    const value=session.text===state.get(n)?null:session.text;
+    const saved=review.editDraft(n,value,session.pending?.draft_id);
+    session.editFailed=saved===false;
+    if(session.editFailed){$('eq').textContent='本机未能保存，请先复制保留。';return false}
+    session.pending=saved;
+    showEdit();
+    advice?.refresh(n);
     return true;
   }
   function capture(){
     if(session.writing){
       if(session.text===input.value)return;
       session.text=input.value;
-      const value=session.text===state.get(n)?null:session.text;
-      session.pending=review.editDraft(n,value,session.pending?.draft_id);
-      showEdit();
-      advice?.refresh(n);
+      captureEdit();
     }else if(session.comment!==input.value){
       session.comment=input.value;
       draftComment();
     }
+  }
+  function refreshActions(){
+    const exposed=note&&review.exposed(note);
+    $('delete').hidden=session.writing||!note||!!note.correction;
+    $('delete').textContent=exposed?'撤回意见':'删除';
+    $('clear-local').hidden=session.writing||!(note?.correction||exposed);
   }
   function tab(write){
     session.writing=write;
@@ -1504,11 +1654,12 @@ function edit(n,q,note,draft,writing=false){
     $('ed-protect').hidden=!guard;
     $('ed-protect').textContent=guard?'高光护栏：'+guard:'';
     $('es').textContent=write?'保存改字':'保存批注';
-    $('eq').textContent=write?'':q;
+    $('eq').textContent=write?(session.editFailed?'本机未能保存，请先复制保留。':''):q;
     input.setAttribute('aria-label',write?'改原文':'批注');
     input.value=write?session.text:session.comment;
     showTags(write);
-    $('delete').hidden=write||!note||!!note.correction;
+    refreshActions();
+    toggleWholeActions(write);
     showEdit();
     $('ed-local-hint').hidden=write||!session.hint;
   }
@@ -1517,23 +1668,20 @@ function edit(n,q,note,draft,writing=false){
   for(const id of ['ed-note','ed-edit','et','ec','es','eq','ed-location'])$(id).hidden=P.readOnly;
   $('ed-edit').hidden=P.readOnly||!n;
   if(P.readOnly){
-    for(const id of ['delete','restore','ed-local-hint'])$(id).hidden=true;
+    for(const id of ['delete','clear-local','restore','ed-local-hint'])$(id).hidden=true;
   }else{
     if(!writing){showLocalHint();session.hint=!$('ed-local-hint').hidden}
     tab(writing);
     $('ed-note').onclick=()=>{capture();tab(false)};
     $('ed-edit').onclick=()=>{capture();tab(true)};
     input.oninput=capture;
-    $('delete').onclick=()=>{
-      clearDraft();
-      if(closeEditor())review.save(notes.filter(x=>x.note_id!==note.note_id));
-    };
+    $('delete').onclick=()=>removeNote(note);
+    $('clear-local').onclick=()=>clearNote(note);
     $('ec').onclick=()=>{
       if(session.writing){
-        if(session.pending)session.pending=review.editDraft(n,null,session.pending.draft_id);
-      }else{
-        clearDraft();
-      }
+        if(session.pending&&review.editDraft(n,null,session.pending.draft_id)===false)return;
+        session.pending=null;session.editFailed=false;
+      }else if(!review.draft(null))return;
       closeEditor();
     };
     $('restore').onclick=()=>{
@@ -1547,19 +1695,29 @@ function edit(n,q,note,draft,writing=false){
       }
       const text=noteFields(session.tags,session.comment);
       if(!hasComment(text)){$('eq').textContent=n?'请点选标签或填写批注。':'请填写批注。';return}
-      clearDraft();
-      closeEditor();
-      review.save(note?notes.map(x=>x.note_id===note.note_id?{...x,...text}:x):[...notes,{n,q,...text,t:new Date().toISOString()}]);
+      if(session.editFailed)return;
+      const list=note?notes.map(x=>x.note_id===note.note_id?{...x,...text}:x):[...notes,{n,q,...text,t:new Date().toISOString()}];
+      const changed=note&&(text.c!==note.c||text.tags.length);
+      const onCommit=()=>{if(changed)advice?.manualEdit?.(note.note_id)};
+      if(review.save(list,true,{finish:true,onCommit}))finishEditor();
+      else $('eq').textContent='本机未能保存，请先复制保留。';
     };
     input.onkeydown=e=>{
       if(!e.isComposing&&e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault?.();$('es').click()}
+    };
+    session.refreshActions=refreshActions;
+    session.finishNote=()=>{
+      if(!session.editFailed)return finishEditor();
+      note=null;session.noteId=undefined;
+      session.comment='';session.tags=[];session.commentFailed=false;
+      tab(true);
     };
     session.saveEdit=saveEdit;
     session.submit=()=>{
       capture();
       // The edit map is shared with the submission pack. Flush it before
       // committing a comment even when its tab is in the background.
-      if(!saveEdit(true))return false;
+      if(!saveEdit())return false;
       if(session.tags.length||session.comment.trim()){tab(false);$('es').click()}
       else closeEditor();
       return !current;
@@ -1571,9 +1729,28 @@ function edit(n,q,note,draft,writing=false){
   (target?row:box).scrollIntoView({block:'nearest'});
   if(box.getBoundingClientRect?.().bottom>window.innerHeight)box.scrollIntoView({block:'end'});
 }
+function drawWhole(){
+  const whole=$('allnotes-bar');
+  whole.replaceChildren();
+  for(const x of notes){
+    if(x.n||x.verdict&&!P.readOnly)continue;
+    const item=make(whole,'div','an-item');
+    make(item,'div','ink',noteDisplayText(x));
+    if(P.readOnly)continue;
+    action(item,'改',()=>edit(0,x.q,x),'an-e');
+    const exposed=review?.exposed(x);
+    if(!x.correction)action(item,exposed?'撤回意见':'删',()=>{
+      if(confirm(exposed?'撤回这条整体意见？':'删除这条整体意见？'))removeNote(x);
+    },'an-d');
+    if(exposed||x.correction)action(item,'本机清除',()=>clearNote(x),'an-clear-local');
+  }
+  whole.classList.toggle('show',!!whole.children.length);
+  toggleWholeActions(!!current?.writing);
+}
 function draw(){
-  const whole=$('allnotes-bar'),pending=$('pending');
-  whole.replaceChildren();pending.replaceChildren();
+  drawWhole();
+  const pending=$('pending');
+  pending.replaceChildren();
   document.querySelectorAll('.dots,.margin').forEach(e=>e.remove());
   const marks=new Map();
   function margin(n){
@@ -1584,21 +1761,12 @@ function draw(){
     return panel;
   }
   for(const x of notes){
-    if(x.verdict&&!P.readOnly)continue;
+    if(!x.n||x.verdict&&!P.readOnly)continue;
     const text=noteDisplayText(x);
-    if(x.n){
-      if(!marks.has(x.n))marks.set(x.n,margin(x.n));
-      action(marks.get(x.n),x.q+'　'+text,()=>edit(x.n,x.q,x),'own');
-      action(pending,'第 '+x.n+' 段　'+text,()=>edit(x.n,x.q,x),'own');
-    }else{
-      const item=make(whole,'div','an-item');
-      make(item,'div','ink',text);
-      if(P.readOnly)continue;
-      action(item,'改',()=>edit(0,x.q,x),'an-e');
-      if(!x.correction)action(item,'删',()=>{if(confirm('删除这条整体意见？'))review.save(notes.filter(y=>y!==x))},'an-d');
-    }
+    if(!marks.has(x.n))marks.set(x.n,margin(x.n));
+    action(marks.get(x.n),x.q+'　'+text,()=>edit(x.n,x.q,x),'own');
+    action(pending,'第 '+x.n+' 段　'+text,()=>edit(x.n,x.q,x),'own');
   }
-  whole.classList.toggle('show',!!whole.children.length);
   for(const key of Object.keys(edits)){
     const n=+key,open=()=>edit(n,$('p'+n).textContent,null,null,true);
     if(!marks.has(n))marks.set(n,margin(n));
@@ -1642,7 +1810,7 @@ function mountAdvice(){
   const covers=(item,n)=>item.start_p<=n&&n<=item.end_p;
   const guard=n=>all.filter(a=>a.tier==='protect'&&covers(a,n)).map(a=>a.issue).join(' · ');
   // Order groups by their highest tier, then walk each paragraph in one visit.
-  const groups=new Map(),adoptedIds=new Map();
+  const groups=new Map(),decisionIds=new Map(),manualIds=new Map();
   const ranked=all.filter(a=>a.tier!=='protect').sort((a,b)=>
     tiers.indexOf(a.tier)-tiers.indexOf(b.tier)||a.start_p-b.start_p);
   for(const item of ranked){
@@ -1664,7 +1832,7 @@ function mountAdvice(){
   const quiet=make(bar,'button','','净读','advice-quiet');
   const show=make(main,'button','quiet','建议','advice-show');
   (title||bar).before(show);
-  let active=null,slip,badge,reminder,adopt,hint;
+  let active=null,slip,badge,reminder,adopt,reject,hint,openNote;
   function range(a){
     return '第 '+a.start_p+(a.end_p>a.start_p?'–'+a.end_p:'')+' 段';
   }
@@ -1675,41 +1843,63 @@ function mountAdvice(){
     mark.setAttribute('aria-expanded','false');
     mark.onclick=()=>active?.start_p===n?close():open(group.entries[0],false);
   }
-  function expectedText(item){
-    return '采纳'+(item.end_p>item.start_p?'（'+range(item)+'）':'')+'：'+item.direction;
+  function expectedText(item,accepted){
+    return (accepted?'采纳':'不采纳')+(item.end_p>item.start_p?'（'+range(item)+'）':'')+'：'+item.direction;
   }
-  function canAdopt(item){
-    const text=typeof item.direction==='string'&&item.direction.trim();
-    if(P.readOnly||item.tier==='reference'||!text)return false;
-    // An open question may end with a separate, explicit recommendation.
-    const conclusion=text.split(/[？?。；]\s*(?:建议|推荐|结论)[：:]?\s*/).at(-1);
-    return !!conclusion&&!/[?？]|二选一|还是|或(?!许)|是否|要不要|[AB]\s*[/／]\s*[AB]/.test(conclusion);
+  function hasDirection(item){
+    return item.tier!=='protect'&&typeof item.direction==='string'&&item.direction.trim().length>0;
+  }
+  function side(item,n){
+    if(!hasDirection(item)||normalizeTags(n.tags).length)return;
+    for(const accepted of [true,false])if(n.c===expectedText(item,accepted))return accepted;
   }
   function noteStatus(item){
-    const entries=groups.get(item.start_p).entries,id=adoptedIds.get(item.key);
-    const live=notes.filter(x=>x.n===item.start_p&&!x.correction&&!x.conflict);
-    const text=expectedText(item),own=id&&live.find(x=>x.note_id===id);
-    // Only the ID returned in this page lifetime authorizes a withdrawal.
-    if(own)return own.c===text?{label:'已采纳',id}:{label:'已留批注'};
-    if(id)adoptedIds.delete(item.key);
-    if(item.direction&&live.some(x=>x.c===text)&&
-       !entries.some(other=>other!==item&&expectedText(other)===text))return {label:'已采纳'};
-    if(entries.length===1&&live.some(x=>/^采纳[：（]/.test(x.c)))return {label:'已留批注'};
-    return {};
+    const entries=groups.get(item.start_p).entries;
+    const live=notes.filter(x=>x.n===item.start_p&&!x.conflict&&!x.suggestion&&!x.verdict);
+    const own=live.find(x=>x.note_id===decisionIds.get(item.key));
+    if(own){
+      if(own.correction)return {id:own.note_id};
+      const accepted=side(item,own);
+      if(accepted!==undefined)return {label:accepted?'已采纳':'已标不采纳',id:own.note_id,accepted};
+      return {label:'已留批注',note:own};
+    }
+    const valid=live.filter(x=>!x.correction);
+    const manual=valid.find(x=>x.note_id===manualIds.get(item.key));
+    if(manual)return {label:'已留批注',note:manual};
+    const matches=valid.filter(x=>side(item,x)!==undefined);
+    if(matches.length){
+      const [note]=matches;
+      if(matches.length!==1||entries.some(other=>other!==item&&side(other,note)!==undefined))return {ambiguous:true};
+      return {label:side(item,note)?'已采纳':'已标不采纳',note};
+    }
+    const edited=entries.length===1&&valid.find(x=>/^(?:不)?采纳[：（]/.test(x.c));
+    return edited?{label:'已留批注',note:edited}:{};
   }
-  function adoptNote(item){
-    if(!closeEditor())return;
-    if(!canAdopt(item)||noteStatus(item).label)return;
-    const n=item.start_p,text=expectedText(item),before=new Set(notes.map(x=>x.note_id));
-    review.save([...notes,{n,q:item.anchor_quote||P.paras[n-1],c:text,note_body:text,tags:[],t:new Date().toISOString()}]);
-    // save normalizes the note and calls draw synchronously.
-    const added=notes.find(x=>!before.has(x.note_id)&&x.n===n&&x.c===text);
-    if(added)adoptedIds.set(item.key,added.note_id);
-    refresh();
+  function decide(item,accepted,previous){
+    if(P.readOnly||!hasDirection(item)||current?.editFailed||current?.commentFailed)return;
+    const {id,label,ambiguous,accepted:selection}=noteStatus(item);
+    if(ambiguous||label&&selection===undefined||previous.id!==id||previous.accepted!==selection)return;
+    const undo=selection===accepted;
+    const n=item.start_p,text=expectedText(item,accepted);
+    const old=id&&notes.find(x=>x.note_id===id);
+    const noteId=id||uid();
+    const value={n,q:item.anchor_quote||P.paras[n-1],c:text,note_body:text,tags:[],
+      t:old?.t||new Date().toISOString(),note_id:noteId,note_rev:old?.note_rev||1};
+    if(old?.exposed)value.exposed=true;
+    const next=undo?notes.filter(x=>x!==old):old?notes.map(x=>x===old?value:x):[...notes,value];
+    function onCommit(saved){
+      if(!undo||saved.some(x=>x.note_id===id&&x.correction))decisionIds.set(item.key,noteId);
+      else decisionIds.delete(item.key);
+    }
+    if(review.save(next,true,{suspend:!!current,onCommit}))finishEditor();
   }
-  function withdraw(item,id){
-    if(!closeEditor()||noteStatus(item).id!==id)return;
-    review.save(notes.filter(x=>x.note_id!==id));
+  function manualEdit(noteId){
+    for(const item of items){
+      if(decisionIds.get(item.key)===noteId||item.status?.note?.note_id===noteId){
+        decisionIds.delete(item.key);
+        manualIds.set(item.key,noteId);
+      }
+    }
   }
   function status(item){
     let editedCount=0;
@@ -1719,26 +1909,34 @@ function mountAdvice(){
     }
     const span=item.end_p-item.start_p+1;
     const edited=!editedCount?'':span===1?'本段已改':'范围内已改 '+editedCount+' 段';
-    const {label,id}=noteStatus(item);
-    return {edited,label,id,done:editedCount===span||!!label};
+    const decision=noteStatus(item);
+    return {edited,...decision,done:editedCount===span||!!decision.label};
   }
   function refresh(n){
+    for(const ids of [decisionIds,manualIds])for(const [key,id] of ids){
+      if(!notes.some(x=>x.note_id===id&&!x.conflict))ids.delete(key);
+    }
     for(const group of groups.values()){
       const {entries,mark}=group;
       if(n&&!entries.some(item=>covers(item,n)))continue;
       for(const item of entries){
         item.status=status(item);
         if(item!==active)continue;
-        const {edited,label,id,done}=item.status;
+        const snapshot=item.status;
+        const {edited,label,accepted,note,ambiguous,done}=snapshot;
         slip.classList.toggle('revised',done);
         badge.textContent=[edited,label].filter(Boolean).join(' · ');
         badge.hidden=!badge.textContent;
-        hint.hidden=label!=='已采纳'||!!id||P.readOnly;
-        if(adopt){
-          adopt.hidden=!!label&&!id;
-          adopt.className=id?'advice-undo':'advice-adopt';
-          adopt.textContent=id?'撤回':'采纳';
-          adopt.onclick=id?()=>withdraw(item,id):()=>adoptNote(item);
+        hint.hidden=P.readOnly||!note&&!ambiguous;
+        hint.textContent=ambiguous?'请在批注中修改':'可在右侧批注中删改';
+        openNote.hidden=P.readOnly||!note;
+        openNote.onclick=()=>{if(note&&noteStatus(item).note===note)edit(note.n,note.q,note)};
+        if(adopt)for(const [button,yes] of [[adopt,true],[reject,false]]){
+          const undo=accepted===yes;
+          button.hidden=!!note||!!ambiguous;
+          button.className=undo?'advice-undo':yes?'advice-adopt':'advice-reject';
+          button.textContent=undo?'撤回':yes?'采纳':'不采纳';
+          button.onclick=()=>decide(item,yes,snapshot);
         }
       }
       const pending=entries.find(item=>!item.status.done);
@@ -1760,7 +1958,7 @@ function mountAdvice(){
     if(!active)return;
     highlight(active,false);
     groups.get(active.start_p).mark.setAttribute('aria-expanded','false');
-    slip.remove();active=reminder=adopt=null;
+    slip.remove();active=reminder=adopt=reject=null;
   }
   function open(item,jump){
     if(jump&&!closeEditor())return;
@@ -1801,10 +1999,14 @@ function mountAdvice(){
       make(detail,'summary','','详情 ▾');
       make(detail,'div','advice-detail',item.detail);
     }
-    hint=make(slip,'small','advice-hint','可在右侧批注中删改');
+    hint=make(slip,'small','advice-hint');
+    openNote=make(slip,'button','advice-open-note','查看批注');
     const actions=make(slip,'div','advice-actions');
     if(!P.readOnly){
-      if(canAdopt(item))adopt=make(actions,'button','advice-adopt','采纳');
+      if(hasDirection(item)){
+        adopt=make(actions,'button','advice-adopt','采纳');
+        reject=make(actions,'button','advice-reject','不采纳');
+      }
       make(actions,'button','advice-edit','改原文').onclick=()=>edit(n,P.paras[n-1],null,null,true);
       make(actions,'button','advice-note','留批注').onclick=()=>edit(n,P.paras[n-1]);
     }
@@ -1828,7 +2030,7 @@ function mountAdvice(){
   quiet.onclick=()=>{setQuiet(true);reviewStorage.setItem(pref,'1')};
   show.onclick=()=>{setQuiet(false);reviewStorage.removeItem(pref)};
   setQuiet(reviewStorage.getItem(pref)==='1');
-  return {count:items.length,guard,refresh};
+  return {count:items.length,guard,refresh,manualEdit};
 }
 function debriefBox(){
   if(!P.debrief.length)return;
@@ -1970,7 +2172,11 @@ function render(data){
     overview:()=>[tally([],()=>null).text,...Object.keys(edits).map(n=>'第 '+n+' 段微调　'+edits[n])].join('\n'),
     beforeSubmit:()=>current?current.submit():state.flush(),
     extras:()=>({edits:Object.keys(edits).map(n=>({n:+n,old:P.paras[n-1],new:edits[n],sha:P.sha})),decisions:[]}),
-    delivered:p=>reviewStorage.setItem(state.key+':sent',JSON.stringify({t:Date.now(),e:Object.fromEntries(p.edits.map(e=>[e.n,e.new]))}))
+    delivered:p=>{
+      reviewStorage.setItem(state.key+':sent',JSON.stringify({t:Date.now(),e:Object.fromEntries(p.edits.map(e=>[e.n,e.new]))}));
+      drawWhole();
+      current?.refreshActions();
+    }
   });
   if(!workshop)advice=mountAdvice();
   state.watch(message=>{
@@ -1978,7 +2184,7 @@ function render(data){
     edits=state.edits;
     for(const n of changed)$('p'+n).textContent=state.get(n);
     if(current?.n){
-      if(!current.pending)current.base=current.text=state.get(current.n);
+      if(!current.pending&&!current.editFailed)current.base=current.text=state.get(current.n);
       if(current.writing){
         if($('et').value!==current.text)$('et').value=current.text;
         $('eq').textContent=message;
@@ -2000,5 +2206,5 @@ function render(data){
   if(!P.readOnly)quoteTool('main p[data-n]',(p,text)=>edit(+p.dataset.n,text));
 }
 </script>
-<div id="gate"><form id="gf"><div>请输入阅读密码</div><input id="gp" aria-label="阅读密码" type="password" autocomplete="current-password"><label style="font-size:14px"><input type="checkbox" id="gr"> 记住密码（仅本机）</label><br><button>打开</button><div id="gm"></div></form></div><script>bindPaper();const ENC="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";function b2u(b){const s=atob(b),bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++)bytes[i]=s.charCodeAt(i);return bytes}async function decryptBytes(pw,data){let r=b2u(data),k=await crypto.subtle.importKey("raw",new TextEncoder().encode(pw),"PBKDF2",false,["deriveKey"]);k=await crypto.subtle.deriveKey({name:"PBKDF2",salt:r.slice(0,16),iterations:600000,hash:"SHA-256"},k,{name:"AES-GCM",length:256},false,["decrypt"]);return crypto.subtle.decrypt({name:"AES-GCM",iv:r.slice(16,28)},k,r.slice(28))}async function dec(pw){return new TextDecoder().decode(await decryptBytes(pw,ENC))}async function go(pw,rem){let raw=await dec(pw);window.PW=pw;try{render(JSON.parse(raw))}catch{document.getElementById("gm").textContent="稿件无法显示，请刷新或重新获取本版。";return}try{sessionStorage.setItem("rv-hub-pw",pw)}catch{}try{if(rem)reviewStorage.setItem("rv-hub-pw",pw)}catch{}document.getElementById("gate").remove();}document.getElementById("gf").onsubmit=async e=>{e.preventDefault();let m=document.getElementById("gm");m.textContent="解密中…";try{await go(document.getElementById("gp").value,document.getElementById("gr").checked)}catch(x){m.textContent="密码不对"}};(async()=>{let h=new URLSearchParams(location.hash.slice(1)).get("k");if(h){try{await go(h,1);history.replaceState(null,"",location.pathname+location.search);return}catch(e){document.getElementById("gm").textContent="请核对阅读密码或重新获取本版。"}}try{let s=sessionStorage.getItem("rv-hub-pw");if(s)try{await go(s,0);return}catch{sessionStorage.removeItem("rv-hub-pw")}}catch{}try{let s=reviewStorage.getItem("rv-hub-pw");if(s)try{await go(s,0)}catch(e){reviewStorage.removeItem("rv-hub-pw")}}catch{}})();</script>
+<div id="gate"><form id="gf"><div>请输入阅读密码</div><input id="gp" aria-label="阅读密码" type="password" autocomplete="current-password"><label style="font-size:14px"><input type="checkbox" id="gr"> 记住密码（仅本机）</label><br><button>打开</button><div id="gm"></div></form></div><script>bindPaper();const ENC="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";function b2u(b){const s=atob(b),bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++)bytes[i]=s.charCodeAt(i);return bytes}async function decryptBytes(pw,data){let r=b2u(data),k=await crypto.subtle.importKey("raw",new TextEncoder().encode(pw),"PBKDF2",false,["deriveKey"]);k=await crypto.subtle.deriveKey({name:"PBKDF2",salt:r.slice(0,16),iterations:600000,hash:"SHA-256"},k,{name:"AES-GCM",length:256},false,["decrypt"]);return crypto.subtle.decrypt({name:"AES-GCM",iv:r.slice(16,28)},k,r.slice(28))}async function dec(pw){return new TextDecoder().decode(await decryptBytes(pw,ENC))}async function go(pw,rem){let raw=await dec(pw);window.PW=pw;try{render(JSON.parse(raw))}catch{document.getElementById("gm").textContent="稿件无法显示，请刷新或重新获取本版。";return}try{sessionStorage.setItem("rv-hub-pw",pw)}catch{}try{if(rem)reviewStorage.setItem("rv-hub-pw",pw)}catch{}document.getElementById("gate").remove();}document.getElementById("gf").onsubmit=async e=>{e.preventDefault();let m=document.getElementById("gm");m.textContent="解密中…";try{await go(document.getElementById("gp").value,document.getElementById("gr").checked)}catch(x){m.textContent="密码不对"}};(async()=>{let h=new URLSearchParams(location.hash.slice(1)).get("k");if(h){try{await go(h,1);history.replaceState(null,"",location.pathname+location.search);return}catch(e){document.getElementById("gm").textContent="请核对阅读密码或重新获取本版。"}}try{let s=sessionStorage.getItem("rv-hub-pw");if(s)try{await go(s,0);return}catch{sessionStorage.removeItem("rv-hub-pw")}}catch{}try{let s=reviewStorage.getItem("rv-hub-pw");if(s)try{await go(s,0)}catch(e){reviewStorage.removeItem("rv-hub-pw")}}catch{}})();</script>
 </body></html>
